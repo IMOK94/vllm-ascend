@@ -59,6 +59,7 @@ from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_pool_bytes_per_block,
 )
 from vllm_ascend.models.glm5next.kv_cache import is_glm5_next_cache_spec
+from vllm_ascend.models.hy_v4_flash.cache_config import group_hy4_packed_cache, is_hy4_packed_cache
 from vllm_ascend.models.kimi_k3.cache_config import _get_kimi_k3_dspark_mixed_kv_cache_groups
 from vllm_ascend.models.kimi_k3.paired_sfa_cache import (
     paired_sfa_cache_config,
@@ -113,6 +114,9 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                 groups = get_glm5_next_kv_cache_groups(vllm_config, kv_cache_spec)
             else:
                 groups = get_qwen4_exp_kv_cache_groups(vllm_config, kv_cache_spec, super().get_kv_cache_groups)
+
+        if kv_cache_spec and all(is_hy4_packed_cache(spec) for spec in kv_cache_spec.values()):
+            return group_hy4_packed_cache(kv_cache_spec)
 
         if groups is None and is_deepseek_v41_cache(kv_cache_spec):
             groups = make_cache_groups(group_cache_specs(kv_cache_spec))
@@ -171,6 +175,18 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
                     super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks),
                 )
             return get_ascend_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+
+    def get_kv_cache_config_from_groups(
+        self, vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec], num_blocks: int
+    ) -> KVCacheConfig:
+        config = super().get_kv_cache_config_from_groups(vllm_config, kv_cache_groups, num_blocks)
+        if config.prefix_cache_retention_interval is None and any(
+            is_hy4_packed_cache(group.kv_cache_spec) for group in kv_cache_groups
+        ):
+            # Keep reusable prompt and shared-prefix tails in the evictable
+            # prefix cache. DSA groups continue hashing all full pages.
+            config.prefix_cache_retention_interval = 0
+        return config
 
     def _get_pool_bytes_per_block(
         self,

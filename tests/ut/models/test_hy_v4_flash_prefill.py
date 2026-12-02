@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+import sys
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_ascend.hisparse.c8 import pack_c8_components
+from vllm_ascend.models.hy_v4_flash import attention
+from vllm_ascend.models.hy_v4_flash import c8_attention as c8_attention
+from vllm_ascend.models.hy_v4_flash import config as hy4_config
+
+
+@pytest.mark.parametrize("other_layer_first", [False, True])
+def test_prefill_attention_uses_current_layer_metadata(monkeypatch, other_layer_first):
+    layer_name = "layers.8.attn"
+    metadata = attention.FlashAttentionMetadata((0, 2), (2,), torch.empty(0), torch.empty(0), prefill_reqs=(True,))
+    entries = [(layer_name, metadata), ("other.attn", SimpleNamespace())]
+    if other_layer_first:
+        entries.reverse()
+    context = SimpleNamespace(attn_metadata=dict(entries))
+    monkeypatch.setattr(attention, "get_forward_context", lambda: context)
+    monkeypatch.setattr(attention, "is_forward_context_available", lambda: True)
+    layer = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name = layer_name
+    layer.native_decode_attention = False
+    layer.use_cann_prefill = True
+    layer.use_eager_prefill_rotary = False
+    layer.fuse_attn_output_gate = False
+    layer.overlap_attn_output_gate = False
+    layer.sequence_parallel_output = False
+    layer.post_proj_norm = None
+    layer.local_heads = 1
+    layer.latent_dim = layer.nope_dim = layer.rope_dim = layer.v_dim = 2
+    layer._project_query = lambda hidden: (hidden, hidden)
+    layer.kv_a_proj_with_mqa = lambda hidden: (hidden,)
+    layer.kv_a_layernorm = lambda kv: kv
+    layer._rotate_qk = lambda positions, q, k: (q, k)
+    layer._project_output_gate = lambda hidden, fuse: hidden[:, :2]
+    layer.o_proj = lambda output: (output,)
+
+    def forward_paged(*args, reuse_prefill_output=False):
+        assert reuse_prefill_output
+        return torch.full_like(args[-1], 3)
+
+    layer._forward_paged = forward_paged
+    output = layer(torch.arange(2), torch.ones(2, 4))
+    torch.testing.assert_close(output, torch.full((2, 2), 3.0))
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize(
+    ("query_lengths", "is_prefilling", "precise_decode", "expect_reuse"),
+    [
+        ((33, 35), (True, True), False, True),
+        ((16, 7), (True, True), False, False),
+        ((6, 6), (False, False), True, False),
+        ((33, 35), (True, False), False, True),
+        ((33, 35), (False, False), False, False),
+        ((33, 35), None, False, False),
+    ],
+    ids=["prefill", "short-prefill", "verify", "mixed", "decode", "unknown"],
+)
+def test_prefill_history_reuse_preserves_candidates_and_outputs(
+    sparse, query_lengths, is_prefilling, precise_decode, expect_reuse
+):
+    generator = torch.Generator().manual_seed(1024)
+    heads, latent, rope, block_size = 2, 512, 64, 8
+    seq_lens = (33, 79)
+    starts = (0, query_lengths[0], sum(query_lengths))
+    model = attention.AscendHYV4FlashAttention.__new__(attention.AscendHYV4FlashAttention)
+    torch.nn.Module.__init__(model)
+    model.window = 8
+    model.ops = attention.triton_ops
+    model.use_cann_prefill = False
+    model.use_pd_decode = False
+    model.bulk_c8_decode_reads = False
+    model.fuse_c8_prefill_window = False
+    model.fuse_prefill_causal_prefix = False
+    model.latent_dim = latent
+    model.kv_width = latent + rope
+    model.kv_storage_width = 656
+    model.use_fp8_cache = True
+    model.batch_verify_attention = False
+    model.incremental_index_pool = False
+    model.scale = 576**-0.5
+    model.learnable_sink_param = torch.randn(heads, generator=generator)
+    model.indexer = None
+    model.use_pd_decode = False
+    model.bulk_c8_decode_reads = False
+    if sparse:
+        keys = torch.randn(20, 128, generator=generator)
+        index_query = torch.randn(starts[-1], heads, 128, generator=generator)
+        index_weight = torch.randn(starts[-1], heads, generator=generator)
+        model.indexer = SimpleNamespace(
+            ratio=4,
+            budget=2,
+            encode_queries=lambda *args: (index_query, index_weight),
+            encode_keys=lambda raw, pos: keys[: raw.shape[0] // 4],
+        )
+        model._read_index_rows = lambda cache, table, size, history, ndim: (
+            torch.zeros(history.numel(), 128),
+            history,
+        )
+    # Each request has its own permuted physical pages. Include unused sidecar
+    # bytes so a read cannot accidentally assume the 656-byte payload stride.
+    pages = torch.randperm(20, generator=generator).reshape(2, 10)
+    rows = pages.numel() * block_size
+    payload = torch.randn(rows, latent, generator=generator).to(torch.float8_e4m3fn)
+    rotary = torch.randn(rows, rope, generator=generator).bfloat16()
+    scales = torch.rand(rows, 4, generator=generator) + 0.01
+    packed = pack_c8_components(payload, rotary, scales)
+    cache = torch.zeros(rows, 1024, dtype=torch.uint8)
+    cache[:, :656] = packed
+    query = torch.randn(starts[-1], heads, latent + rope, generator=generator).bfloat16()
+    weight = torch.randn(heads, latent, 4, generator=generator).bfloat16()
+    builder = attention.FlashMetadataBuilder.__new__(attention.FlashMetadataBuilder)
+    builder.precise_decode = precise_decode
+    metadata = builder.build(
+        0,
+        SimpleNamespace(
+            num_reqs=len(seq_lens),
+            seq_lens_cpu=torch.tensor(seq_lens),
+            query_start_loc_cpu=torch.tensor(starts),
+            query_start_loc=torch.tensor(starts),
+            is_prefilling=torch.tensor(is_prefilling) if is_prefilling is not None else None,
+            block_table_tensor=pages,
+            slot_mapping=torch.empty(0, dtype=torch.long),
+        ),
+    )
+    outputs, snapshots, reads = [], [], []
+    gather = model._gather_attention_rows
+    for prefill_metadata in (replace(metadata, prefill_reqs=()), metadata):
+        model.topk_snapshot = torch.full((starts[-1], 80), -1, dtype=torch.int64)
+        count = []
+
+        def recorded_gather(*args, recorded=count, **kwargs):
+            recorded.append(args[3].numel())
+            return gather(*args, **kwargs)
+
+        model._gather_attention_rows = recorded_gather
+        out = torch.empty(starts[-1], heads * 4, dtype=torch.bfloat16)
+        model._attend_eager(
+            prefill_metadata, cache, block_size, query, query, torch.arange(starts[-1]), query, weight, out
+        )
+        outputs.append(out)
+        snapshots.append(model.topk_snapshot.clone())
+        reads.append(count)
+    torch.testing.assert_close(snapshots[0], snapshots[1], atol=0, rtol=0)
+    torch.testing.assert_close(outputs[0], outputs[1], atol=0, rtol=0)
+    if expect_reuse and not sparse:
+        if is_prefilling and all(is_prefilling):
+            assert len(reads[1]) == len(seq_lens)
+        assert len(reads[1]) < len(reads[0])
+        assert sum(reads[1]) < sum(reads[0])
+    else:
+        assert reads[0] == reads[1]
+
+
+@pytest.mark.parametrize(
+    ("role", "prefill"),
+    [(None, False), ("kv_both", False), ("kv_consumer", False), ("kv_producer", True)],
+)
+def test_hy4_operator_role(role, prefill):
+    transfer = None if role is None else SimpleNamespace(kv_role=role)
+    config = SimpleNamespace(kv_transfer_config=transfer)
+    assert attention.uses_prefill_ops(config) is prefill
+
+
+@pytest.mark.parametrize(
+    ("role", "model_type", "eager", "speculative", "has_triton", "is_950", "expected"),
+    [
+        ("kv_producer", "hy_v4_flash", True, False, True, True, True),
+        ("kv_consumer", "hy_v4_flash", True, False, True, True, False),
+        ("kv_producer", "hy_v4", True, False, True, True, False),
+        ("kv_producer", "hy_v4_flash", False, False, True, True, False),
+        ("kv_producer", "hy_v4_flash", True, True, True, True, False),
+        ("kv_producer", "hy_v4_flash", True, False, False, True, False),
+        ("kv_producer", "hy_v4_flash", True, False, True, False, False),
+    ],
+)
+def test_hy4_eager_prefill_fusions_follow_runtime_conditions(
+    monkeypatch, role, model_type, eager, speculative, has_triton, is_950, expected
+):
+    monkeypatch.setattr(hy4_config, "HAS_TRITON", has_triton)
+    monkeypatch.setattr(hy4_config, "is_950", lambda: is_950)
+    config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(kv_role=role),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type=model_type), enforce_eager=eager),
+        speculative_config=object() if speculative else None,
+    )
+    assert hy4_config.uses_eager_prefill_fusions(config) is expected
+
+
+@pytest.mark.parametrize("heads", [16, 32])
+def test_banded_head_groups_preserve_sink_and_head_order(monkeypatch, heads):
+    generator = torch.Generator().manual_seed(41)
+    query = torch.randn(3, heads, 576, generator=generator)
+    key = torch.randn(5, 576, generator=generator)
+    value = key[:, :512].contiguous()
+    sink = torch.linspace(-3, 3, heads)
+    scale = 576**-0.5
+    calls = []
+
+    def window_logits(q, k):
+        scores = torch.einsum("qhd,kd->hqk", q, k) * scale
+        relative = torch.arange(5) - torch.arange(2, 5)[:, None]
+        return scores.masked_fill((relative > 0) | (relative < -2), -torch.inf)
+
+    def with_sink(scores, sink_logits):
+        extra = sink_logits[:, None, None].expand(-1, scores.size(1), 1)
+        return torch.cat((scores, extra), dim=-1).softmax(-1)[..., :-1]
+
+    def fusion(q, k, v, num_heads, layout, **options):
+        calls.append(num_heads)
+        assert layout == "BSND" and num_heads == 16 and options["pre_tockens"] == 2
+        scores = window_logits(q[0], k[0, :, 0])
+        probabilities = scores.softmax(-1) if options["sink"] is None else with_sink(scores, options["sink"])
+        context = torch.einsum("hqk,kd->qhd", probabilities, v[0, :, 0])
+        maximum = scores.amax(-1, keepdim=True)
+        denominator = (scores - maximum).exp().sum(-1, keepdim=True)
+        return context[None], maximum[None], denominator[None]
+
+    monkeypatch.setattr(c8_attention, "_prepare_banded_c8", lambda *args: (key, value))
+    monkeypatch.setattr(c8_attention, "_band_mask", lambda *args: None)
+    monkeypatch.setattr(torch.npu, "current_stream", lambda *args: SimpleNamespace(npu_stream=0))
+    monkeypatch.setattr(c8_attention.torch_npu, "npu_fusion_attention", fusion)
+    actual = c8_attention._attend_c8_banded(query, None, None, 64, len(key), sink, scale, window=3)
+    expected = torch.einsum("hqk,kd->qhd", with_sink(window_logits(query, key), sink), value)
+    torch.testing.assert_close(actual, expected)
+    assert calls == [16] * (heads // 16)
+
+
+@pytest.mark.skipif(not torch.npu.is_available(), reason="requires an Ascend NPU")
+def test_split_window_sink_kernel_writes_each_head_slice():
+    if not c8_attention.HAS_TRITON or not c8_attention.is_950():
+        pytest.skip("requires the 950 Triton sink path")
+    from vllm_ascend.models.hy_v4_flash.c8_attention import _write_window_output
+
+    tokens, heads = 35, 16
+    generator = torch.Generator().manual_seed(19)
+    context = torch.randn(tokens, 2 * heads, 512, generator=generator).to(torch.bfloat16).npu()
+    maximum = torch.randn(1, heads, tokens, 8, generator=generator).npu()
+    total = torch.rand(1, heads, tokens, 8, generator=generator).add_(0.25).npu()
+    sink = torch.linspace(-3, 3, 2 * heads).npu()
+    output = torch.empty_like(context)
+    log_partition = (maximum[0, :, :, 0] + total[0, :, :, 0].log()).T
+    for first in (0, heads):
+        part = slice(first, first + heads)
+        _write_window_output(context[:, part], maximum, total, sink, output, first)
+        expected = context[:, part].float() * torch.sigmoid(log_partition - sink[part]).unsqueeze(-1)
+        torch.testing.assert_close(output[:, part], expected.bfloat16(), atol=0.015625, rtol=0.0078125)
+
+
+@pytest.mark.parametrize(
+    "heads,queries,layout",
+    [(8, 512, "BSND"), (16, 512, "BSND"), (16, 511, "PA_BSND"), (32, 512, "PA_BSND")],
+)
+def test_sparse_kv_preserves_logical_page_order(monkeypatch, heads, queries, layout):
+    block_size, length = 64, 513
+    row_bytes = c8_attention.C8_ROW_BYTES
+    table = torch.arange(8, -1, -1, dtype=torch.int32)
+    # A distinct byte per physical row exposes page reordering and last-page truncation.
+    row_ids = torch.arange(9 * block_size).to(torch.uint8)
+    cache = row_ids[:, None].expand(-1, row_bytes + 4).contiguous()
+    expected = row_ids.view(-1, block_size)[table.long()].flatten()
+    query = torch.empty(queries, heads, 576, dtype=torch.bfloat16)
+    selected = torch.zeros(queries, 2048, dtype=torch.int32)
+
+    def sparse(q, key, value, indices, *args, **options):
+        assert options["layout_kv"] == layout
+        assert key.data_ptr() == value.data_ptr()
+        actual = key.view(torch.uint8).reshape(-1, row_bytes)[:, 0]
+        if layout == "BSND":
+            assert "block_table" not in options
+            torch.testing.assert_close(actual, expected[:length])
+        else:
+            assert options["block_table"].numel() == len(table)
+            torch.testing.assert_close(actual, expected)
+        return q[..., :1], None, None
+
+    monkeypatch.setitem(sys.modules, "cann_ops_transformer", SimpleNamespace(kv_quant_sparse_flash_attention=sparse))
+    context = c8_attention.attend_c8_v2(
+        query, cache, table, block_size, selected, length, torch.zeros(heads), 1.0, compact_prefix=0
+    )
+    assert context.shape == (queries, heads, 1)

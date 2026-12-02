@@ -113,6 +113,7 @@ accuracy_tests:
   - tests/e2e/pull_request/four_card/spec_decode/test_dspark_deepseekv4.py
   - tests/e2e/pull_request/four_card/spec_decode/test_mtp_qwen3_next.py
   - tests/e2e/pull_request/four_card/spec_decode/test_mtp_step3p5.py
+  - tests/e2e/pull_request/four_card/test_hy4_flash.py
 
 # === Runner Mapping ===
 # Maps test paths to logical partitions using regex patterns.
@@ -146,6 +147,9 @@ runner_mapping:
   tests/e2e/pull_request/one_card/test_hisparse_(attention|integration|prefill_staging)\.py$:
     default: a5-4
   tests/e2e/pull_request/four_card/test_glm5_3_flash_hif8\.py$:
+    default: a5-4
+  # HY4 Flash only runs on Ascend 950DT (A5).
+  tests/e2e/pull_request/four_card/test_hy4_flash\.py$:
     default: a5-4
   tests/e2e/pull_request/one_card:
     default: a2-1
