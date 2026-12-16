@@ -59,14 +59,21 @@ def _copy_pool_keys(
     DEVICE_START: tl.constexpr,
     DEVICE_END: tl.constexpr,
     WRITE_C8: tl.constexpr,
+    MIN_READ_GROUPS: tl.constexpr,
 ):
     row = tl.program_id(0) * GROUPS + tl.arange(0, GROUPS)
     lane = tl.arange(0, WIDTH)
     start = tl.load(first_group) if DEVICE_START else first_group
     group = row + start
-    live = row < num_groups
+    output = row < num_groups
+    live = output
     if DEVICE_END:
-        live = live & (group < tl.load(end_group))
+        end = tl.load(end_group)
+        live = live & (group < end)
+        if MIN_READ_GROUPS > 0:
+            # Initialize every row visible to LightningIndexer, including
+            # its short-query padding. Leave the unused graph capacity alone.
+            output = output & (row < tl.maximum(end, MIN_READ_GROUPS))
     address = pool_key_addresses(block_table, group, lane, live, ROW_WIDTH, BLOCK_SIZE, RATIO, LANES_PER_ROW)
     key_address = row[:, None] * WIDTH + lane[None, :]
     mask = live[:, None]
@@ -80,10 +87,14 @@ def _copy_pool_keys(
             _store_c8_rows(values, pages, scales, target, lane, live, WIDTH)
     else:
         values = tl.load(cache + address, mask=mask, other=0).to(tl.float32)
-        tl.store(keys + key_address, values, mask=row[:, None] < num_groups)
+        tl.store(keys + key_address, values, mask=output[:, None])
 
 
-def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, write, end_group=None, c8_pages=None):
+def copy_pool_keys(
+    cache, block_table, keys, first_group, block_size, ratio, *, write, end_group=None, c8_pages=None, min_read_groups=0
+):
+    if min_read_groups and (write or end_group is None or not isinstance(first_group, int) or first_group != 0):
+        raise ValueError("Bounded IndexPool reads require a device end and a zero-based read")
     # The rounded E4M3 values have power-of-two row scales and fit exactly in BF16.
     cache = cache.view(torch.bfloat16)
     pages, scales = c8_pages if c8_pages is not None else (None, None)
@@ -106,6 +117,7 @@ def copy_pool_keys(cache, block_table, keys, first_group, block_size, ratio, *, 
         isinstance(first_group, torch.Tensor),
         end_group is not None,
         c8_pages is not None,
+        min_read_groups,
         num_warps=1,
     )
 

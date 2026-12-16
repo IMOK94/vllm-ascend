@@ -1032,8 +1032,9 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
     num_tokens = query.shape[0]
     num_queries = num_tokens // seq_lens.shape[0]
     geometry = {}
-    if layer.use_pd_decode:
-        # Cache only read-only tensors within this forward and stream.
+    if layer.use_pd_decode or (query.device.type == "npu" and is_forward_context_available()):
+        # Mixed serving can reuse the same read-only geometry as dedicated
+        # decode. Metadata, device and stream must match within this forward.
         context = get_forward_context()
         stream = torch.npu.current_stream(query.device).npu_stream
         key: tuple[Any, ...] = (id(meta), num_tokens, query.device, stream)
@@ -1343,7 +1344,11 @@ def _forward_decode_graph(layer, meta, cache, block_size, hidden, q_c, positions
                 geometry[candidate_key] = candidates
             selected = candidates[request]
         else:
-            if layer.incremental_index_pool and batched_selected is None:
+            if (
+                layer.incremental_index_pool
+                and batched_selected is None
+                and getattr(layer, "maintain_index_pool", True)
+            ):
                 _update_decode_pool(
                     layer,
                     cache,
@@ -1495,8 +1500,17 @@ def _read_decode_pool(layer, cache, table, block_size, seq_len, position_ndim, *
             dtype=torch.bfloat16 if getattr(layer, "decode_data_fusions", False) else torch.float32,
             device=cache.device,
         )
+        # Native BSND reads at most max(floor(seq_len / ratio), budget + 1)
+        # rows via seqused_k. Other readers can touch the entire allocation.
+        bounded_read = (
+            full_graph
+            and layer.ops is triton_ops
+            and keys.dtype == torch.bfloat16
+            and (layer.indexer.num_heads, ratio, layer.indexer.budget) == PAGED_POOL_DECODE_SHAPE[1:]
+        )
+        options = {"min_read_groups": layer.indexer.budget + 1} if bounded_read else {}
         layer.ops.copy_pool_keys(
-            cache, table, keys, 0, block_size, ratio, write=False, end_group=end if full_graph else None
+            cache, table, keys, 0, block_size, ratio, write=False, end_group=end if full_graph else None, **options
         )
         return keys
     history = torch.arange(groups * ratio, device=cache.device)

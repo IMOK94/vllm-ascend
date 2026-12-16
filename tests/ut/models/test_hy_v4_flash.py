@@ -41,7 +41,7 @@ from vllm_ascend.hisparse.c8 import C8_ROW_BYTES
 from vllm_ascend.models.deepseek_v41.engram import npu
 from vllm_ascend.models.deepseek_v41.engram.npu import SharedUvaBuffer
 from vllm_ascend.models.hy_v4_flash import attention, attention_backend, engram
-from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, PackedSlidingWindowSpec
+from vllm_ascend.models.hy_v4_flash.config import PACKED_CACHE_FORMAT, PackedSlidingWindowSpec, pd_role
 from vllm_ascend.models.hy_v4_flash.engram import (
     FlashEngram,
     FlashNgramHashState,
@@ -232,6 +232,37 @@ class TestHYV4Flash(unittest.TestCase):
         validate_runtime(config)
         with patch.object(config, "speculative_config", SimpleNamespace(method="dfly")):
             validate_runtime(config)
+        store = {"kv_connector": "AscendStoreConnector", "kv_role": "kv_both"}
+        pd = {"kv_connector": "MooncakeConnectorV2", "kv_role": "kv_consumer"}
+        multi = {"kv_connector": "MultiConnector", "kv_role": "kv_both"}
+        for connector, extra, expected in (
+            (store, {}, None),
+            (dict(store, kv_role="kv_producer"), {}, None),
+            (pd, {}, "kv_consumer"),
+            (multi, {"connectors": [pd, store]}, "kv_consumer"),
+            (multi, {"connectors": [store, dict(pd, kv_role="kv_producer")]}, "kv_producer"),
+        ):
+            transfer = SimpleNamespace(**connector, kv_connector_extra_config=extra)
+            with (
+                patch.object(config, "kv_transfer_config", transfer),
+                patch.object(engram, "is_950", return_value=True),
+            ):
+                validate_runtime(config)
+                self.assertEqual(pd_role(config), expected)
+                self.assertEqual(engram.uses_prefill_ops(config), expected != "kv_consumer")
+                self.assertEqual(engram.uses_decode_fusions(config), expected != "kv_producer")
+        for connector, extra in (
+            (store, {"discard_partial_chunks": False}),
+            (store, {"use_layerwise": True}),
+            (pd, {"use_layerwise": True}),
+            (multi, {"connectors": [pd, pd]}),
+            (multi, {"connectors": [pd, dict(store, kv_connector_extra_config={"use_layerwise": True})]}),
+            (multi, {"connectors": [store, dict(pd, kv_connector_extra_config={"use_layerwise": True})]}),
+            (multi, {"connectors": [pd, dict(store, kv_connector_extra_config={"discard_partial_chunks": False})]}),
+        ):
+            transfer = SimpleNamespace(**connector, kv_connector_extra_config=extra)
+            with patch.object(config, "kv_transfer_config", transfer), self.assertRaises(ValueError):
+                validate_runtime(config)
         for feature in ("speculative_config", "kv_transfer_config"):
             with (
                 self.subTest(feature=feature),
@@ -654,7 +685,10 @@ def test_batched_indexpool_encoding_preserves_scalar_page_write_order(monkeypatc
 def test_paged_selection_metadata_preserves_padded_query_window(monkeypatch, batch, quantized):
     ops = SimpleNamespace()
 
-    from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import prepare_paged_indexpool_selection
+    from vllm_ascend.ops.triton.hy_v4_flash.select_indexpool import (
+        _indexpool_selection_geometry,
+        prepare_paged_indexpool_selection,
+    )
 
     visible = torch.arange(4090, 4096).expand(batch, -1).clone()
     visible[-1, -2:] = -1
@@ -679,6 +713,69 @@ def test_paged_selection_metadata_preserves_padded_query_window(monkeypatch, bat
     torch.testing.assert_close(residual, expected_residual)
     assert observed[0]["batch_size"] == batch
     assert observed[0]["max_seqlen_q"] == 6
+    for i, row in enumerate(visible):
+        used, remainder, cutoff, offsets = _indexpool_selection_geometry(row)
+        torch.testing.assert_close(used, lengths[i : i + 1])
+        torch.testing.assert_close(remainder, residual[i : i + 1])
+        torch.testing.assert_close(cutoff, row // 4)
+        torch.testing.assert_close(offsets, torch.arange(4))
+
+
+@pytest.mark.parametrize(
+    "full_graph,fusions,heads,min_read_groups",
+    [(True, True, 16, 512), (True, False, 16, None), (True, True, 8, None), (False, True, 16, None)],
+)
+def test_only_contiguous_bf16_indexer_can_leave_unused_capacity_unwritten(
+    monkeypatch, full_graph, fusions, heads, min_read_groups
+):
+    calls = []
+
+    def capture_copy(*args, **kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(attention_backend.triton_ops, "copy_pool_keys", capture_copy)
+    layer = SimpleNamespace(
+        indexer=SimpleNamespace(ratio=4, budget=511, num_heads=heads),
+        ops=attention_backend.triton_ops,
+        incremental_index_pool=True,
+        max_model_len=4096,
+        decode_data_fusions=fusions,
+    )
+    length = torch.tensor(384) if full_graph else 384
+    result = attention_backend._read_decode_pool(layer, torch.empty(0), None, 64, length, 1, full_graph=full_graph)
+    assert result.shape == (1024 if full_graph else 96, 128)
+    assert len(calls) == 1
+    assert calls[0]["write"] is False
+    assert calls[0].get("min_read_groups") == min_read_groups
+
+
+def test_standalone_dense_cache_write_omits_index_projection():
+    def unexpected_projection(_):
+        pytest.fail("Permanently dense local cache should not project IndexPool keys")
+
+    layer = SimpleNamespace(
+        fuse_c8_write=False,
+        maintain_index_pool=False,
+        indexer=SimpleNamespace(token_key_projection=unexpected_projection),
+        _pack_kv=lambda kv, pe: torch.cat((kv, pe), dim=-1),
+    )
+    cache = torch.zeros(3, 16)
+    keys = attention.AscendHYV4FlashAttention._write_cache_rows(
+        layer,
+        cache,
+        SimpleNamespace(slot_mapping=torch.tensor([1, 2])),
+        torch.zeros(2, 4),
+        torch.ones(2, 4),
+        torch.full((2, 2), 2.0),
+        torch.arange(2),
+        2,
+        full_graph=True,
+    )
+    assert keys is None
+    assert not cache[0].any()
+    assert (cache[1:, :4] == 1).all()
+    assert (cache[1:, 4:6] == 2).all()
+    assert not cache[1:, 6:].any()
 
 
 @pytest.mark.parametrize("incremental_pool", [False, True])

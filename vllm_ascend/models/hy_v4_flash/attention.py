@@ -948,6 +948,12 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 use_eager_fp8_encoding=(self.use_cann_prefill and use_a5_c8 and vllm_config.model_config.enforce_eager),
             )
         )
+        # Even a short local prefill can feed a long request on another
+        # worker. Only a standalone, permanently dense engine may omit keys.
+        self.maintain_index_pool = self.indexer is not None and (
+            vllm_config.kv_transfer_config is not None
+            or self.max_model_len > (self.indexer.budget + 1) * self.indexer.ratio
+        )
         requested_decode_li = (
             self.use_pd_decode
             and self.indexer is not None
@@ -1314,7 +1320,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             )
         )
         keys = index_norm = None
-        if self.indexer is not None:
+        if self.indexer is not None and self.maintain_index_pool:
             keys = self.indexer.token_key_projection(hidden[:num_tokens])[0]
             norm = self.indexer.token_key_norm
             if (

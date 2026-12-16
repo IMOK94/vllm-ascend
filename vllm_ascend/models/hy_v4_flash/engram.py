@@ -42,6 +42,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.engram_hash import (
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 from .attention_backend import flash_metadata_batch
+from .config import is_decode_consumer, pd_role
 
 if TYPE_CHECKING:
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
@@ -74,18 +75,11 @@ def is_decode_batch(batch):
 
 
 def uses_prefill_ops(config):
-    transfer = config.kv_transfer_config
-    return transfer is None or transfer.kv_role == "kv_producer"
-
-
-def is_decode_consumer(config):
-    transfer = config.kv_transfer_config
-    return transfer is not None and transfer.kv_role == "kv_consumer"
+    return pd_role(config) in (None, "kv_producer")
 
 
 def uses_decode_fusions(config):
-    transfer = config.kv_transfer_config
-    return (transfer is None or transfer.kv_role == "kv_consumer") and is_950()
+    return pd_role(config) in (None, "kv_consumer") and is_950()
 
 
 _CANN_ENGRAM_MAX_TOKENS = 512
@@ -853,12 +847,7 @@ class FlashEngram(nn.Module):
             if storage.dp_shared_memory:
                 raise ValueError("Flash Engram DP shared memory requires checkpoint loading")
             dtype = torch.float8_e4m3fn if config.engram_fp8_embedding else torch.bfloat16
-        map_decode_bf16 = (
-            storage.cpu_offload
-            and HAS_TRITON
-            and is_950()
-            and (vllm_config.kv_transfer_config is None or is_decode_consumer(vllm_config))
-        )
+        map_decode_bf16 = storage.cpu_offload and HAS_TRITON and uses_decode_fusions(vllm_config)
         self.multi_head_embedding = FlashEmbedding(
             sizes,
             layout.head_dim,
