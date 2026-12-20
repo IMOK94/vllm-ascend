@@ -991,16 +991,14 @@ class FlashEngram(nn.Module):
         return result
 
     def forward(self, hidden, hashes, embedding_rows=None):
-        if (
-            is_decode_batch(get_flash_attention_metadata(self.metadata_layer_name))
-            and hidden.device.type == "npu"
-            and is_950()
-            and HAS_TRITON
-        ):
+        batch = get_flash_attention_metadata(self.metadata_layer_name)
+        if is_decode_batch(batch) and hidden.device.type == "npu" and is_950() and HAS_TRITON:
             return self._forward_decode(hidden, hashes, embedding_rows)
-        return self._forward_prefill(hidden, hashes, embedding_rows)
+        return self._forward_prefill(
+            hidden, hashes, embedding_rows, prefill_reference_tokens=getattr(batch, "prefill_reference_tokens", 0)
+        )
 
-    def _forward_prefill(self, hidden, hashes, embedding_rows=None):
+    def _forward_prefill(self, hidden, hashes, embedding_rows=None, *, prefill_reference_tokens=0):
         rows = self.multi_head_embedding(hashes) if embedding_rows is None else embedding_rows
         eps = torch.finfo(torch.float32).eps
         use_fused = (
@@ -1026,12 +1024,11 @@ class FlashEngram(nn.Module):
         local_hashes = hashes[:, local.head_start : local.head_end]
         # Mapped prefetch writes zeros for negative hashes while it gathers.
         x = rows if embedding_rows is not None else rows.masked_fill(local_hashes.unsqueeze(-1) < 0, 0)
+        # A cache hit can leave <512 rows. Keep the same RMS reduction
+        # and BF16 rounding boundaries as the original long prefill.
+        use_prefill_norm = use_fused and (x.shape[0] >= 512 or prefill_reference_tokens >= 512)
         use_lookup_kernel = (
-            use_fused
-            and x.shape[0] >= 512
-            and x.dtype == gamma.dtype == torch.float32
-            and x.is_contiguous()
-            and gamma.is_contiguous()
+            use_prefill_norm and x.dtype == gamma.dtype == torch.float32 and x.is_contiguous() and gamma.is_contiguous()
         )
         fuse_inverse = (
             use_lookup_kernel
@@ -1073,8 +1070,7 @@ class FlashEngram(nn.Module):
             query = hidden[:, channel]
             key_norm, query_norm = self.norm_key[channel], self.norm_query[channel]
             if (
-                use_fused
-                and hidden.shape[0] >= 512
+                use_prefill_norm
                 and key.dtype is torch.bfloat16
                 and key.is_contiguous()
                 and key_norm.eps is None
@@ -1096,7 +1092,7 @@ class FlashEngram(nn.Module):
             value = self._project(self.value_proj, x)
         simple_dots = use_fused and all(dot.dtype is torch.bfloat16 and dot.is_contiguous() for dot in dots)
         contiguous_value_norm = (
-            use_fused and value.dtype == torch.bfloat16 and value.is_contiguous() and 512 <= value.shape[0] <= 4096
+            use_prefill_norm and value.dtype == torch.bfloat16 and value.is_contiguous() and value.shape[0] <= 4096
         )
         large_prefill_epilogue = (
             use_fused and value.dtype == torch.bfloat16 and value.is_contiguous() and 4096 < value.shape[0] <= 16384

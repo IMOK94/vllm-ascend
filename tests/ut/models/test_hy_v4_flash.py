@@ -1623,6 +1623,21 @@ def make_engram(tp=1, dtype=torch.bfloat16):
     return layer
 
 
+def test_engram_passes_apc_length_without_expanding_suffix(monkeypatch):
+    layer = make_engram(tp=8)
+    hidden = torch.empty((127, 4, 8), dtype=torch.bfloat16)
+    hashes = torch.zeros(127, 16, dtype=torch.long)
+    batch = SimpleNamespace(prefill_reqs=(True,), prefill_reference_tokens=2047)
+    monkeypatch.setattr(engram, "get_flash_attention_metadata", lambda _: batch)
+    prefill = Mock(return_value=hidden)
+    monkeypatch.setattr(layer, "_forward_prefill", prefill)
+    assert layer(hidden, hashes) is hidden
+    prefill.assert_called_once_with(hidden, hashes, None, prefill_reference_tokens=2047)
+    batch.prefill_reference_tokens = 0
+    layer(hidden, hashes)
+    prefill.assert_called_with(hidden, hashes, None, prefill_reference_tokens=0)
+
+
 @pytest.mark.parametrize("rows", [1, 6, 768])
 def test_packed_projection_preserves_key_value_order_and_strided_views(rows):
     layer = make_engram()
@@ -2083,6 +2098,40 @@ def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, t
             embedding.prefetch_rows.assert_called_once_with(i, out=rows[i])
         else:
             embedding.prefetch_rows.assert_not_called()
+
+
+@pytest.mark.parametrize("mask", [(True,), (True, True), (False,), (True, False), ()])
+def test_apc_reference_length_is_limited_to_pure_hy4_prefills(monkeypatch, mask):
+    monkeypatch.setattr("vllm_ascend.models.hy_v4_flash.config.is_950", lambda: True)
+    config = SimpleNamespace(
+        speculative_config=None,
+        kv_transfer_config=None,
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=3072),
+        model_config=SimpleNamespace(
+            quantization="fp8", hf_text_config=SimpleNamespace(model_type="hy_v4_flash", num_experts_per_tok=16)
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=8, data_parallel_size=1, enable_expert_parallel=True),
+    )
+    n = len(mask)
+    meta = SimpleNamespace(
+        num_reqs=n,
+        query_start_loc_cpu=torch.arange(n + 1) * 127,
+        seq_lens_cpu=torch.full((n,), 2047),
+        seq_lens=torch.full((n,), 2047),
+        is_prefilling=torch.tensor(mask, dtype=torch.bool),
+        block_table_tensor=torch.zeros((n, 16), dtype=torch.int32),
+        slot_mapping=torch.arange(n * 127),
+    )
+    builder = attention_backend.FlashMetadataBuilder(None, ["attn"], config, torch.device("cpu"))
+    expected = min(2047 * n, 3072) if mask and all(mask) else 0
+    assert builder.build(0, meta).prefill_reference_tokens == expected
+    assert builder.build_for_cudagraph_capture(meta).prefill_reference_tokens == 0
+    config.parallel_config.data_parallel_size = 2
+    other = attention_backend.FlashMetadataBuilder(None, ["attn"], config, torch.device("cpu"))
+    assert other.build(0, meta).prefill_reference_tokens == 0
+    meta.seq_lens_cpu.fill_(127)
+    assert builder.build(0, meta).prefill_reference_tokens == 0
 
 
 @pytest.mark.parametrize("precise", [False, True])

@@ -54,6 +54,8 @@ from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_cand
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import head_bmm as _head_bmm
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
+from .config import uses_consistent_prefix_prefill
+
 
 @dataclass
 class FlashAttentionMetadata:
@@ -66,6 +68,8 @@ class FlashAttentionMetadata:
     prefill_reqs: tuple[bool, ...] = ()
     query_start_loc_device: torch.Tensor | None = None
     expanded_window_plan: tuple | None = None
+    # Scheduling hint only. Query lengths and actual work stay suffix-sized.
+    prefill_reference_tokens: int = 0
 
 
 def get_flash_attention_metadata(layer_name: str | None = None) -> FlashAttentionMetadata | None:
@@ -134,10 +138,19 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.precise_decode = vllm_config.speculative_config is not None
+        self._prefix_prefill_limit = (
+            vllm_config.scheduler_config.max_num_batched_tokens if uses_consistent_prefix_prefill(vllm_config) else 0
+        )
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         meta = common_attn_metadata
         query_starts, seq_lens, precise_decode_reqs, prefill_reqs = flash_request_fields(meta, self.precise_decode)
+        reference_tokens = 0
+        if self._prefix_prefill_limit and prefill_reqs and all(prefill_reqs):
+            # Include existing prefixes for operator selection, bounded by one prefill chunk.
+            full_batch = min(sum(seq_lens), self._prefix_prefill_limit)
+            if full_batch > query_starts[-1]:
+                reference_tokens = full_batch
         return FlashAttentionMetadata(
             query_starts,
             seq_lens,
@@ -145,12 +158,14 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
             meta.slot_mapping,
             precise_decode_reqs,
             prefill_reqs=prefill_reqs,
+            prefill_reference_tokens=reference_tokens,
             query_start_loc_device=getattr(meta, "query_start_loc", None),
         )
 
     def build_for_cudagraph_capture(self, common_attn_metadata):
         metadata = self.build(0, common_attn_metadata)
         metadata.decode_seq_lens = common_attn_metadata.seq_lens
+        metadata.prefill_reference_tokens = 0
         return metadata
 
 

@@ -76,6 +76,24 @@ def pd_role(config) -> str | None:
     return transfer.kv_role
 
 
+def uses_consistent_prefix_prefill(config) -> bool:
+    """Match long-prefill numerics for short APC suffixes on the 950 TP8 FP8 path."""
+    if getattr(getattr(config, "cache_config", None), "enable_prefix_caching", False) is not True:
+        return False
+    model = config.model_config
+    parallel = config.parallel_config
+    return (
+        model.hf_text_config.model_type == "hy_v4_flash"
+        and model.quantization == "fp8"
+        and parallel.tensor_parallel_size == 8
+        and parallel.data_parallel_size == 1
+        and parallel.enable_expert_parallel
+        and model.hf_text_config.num_experts_per_tok >= parallel.tensor_parallel_size
+        and pd_role(config) is None
+        and is_950()
+    )
+
+
 def uses_prefill_ops(vllm_config) -> bool:
     """Select the optimized operator family for dedicated Prefill instances."""
     return pd_role(vllm_config) == "kv_producer"
