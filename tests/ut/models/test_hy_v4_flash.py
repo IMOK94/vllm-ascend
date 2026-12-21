@@ -1096,10 +1096,7 @@ def _decode_index_layer(cache, *, c8: bool):
     return layer
 
 
-@pytest.mark.parametrize("cold", [False, True])
-def test_c8_full_recall_prefill_reuses_only_bulk_rows_within_each_request(cold):
-    # Two different page tables, two bulk tiles each, and one small tail.
-    rng = torch.Generator().manual_seed(77)
+def _c8_prefill_layer(rng, heads):
     rows = 6 * 128
     cache = torch.cat(
         (
@@ -1113,7 +1110,15 @@ def test_c8_full_recall_prefill_reuses_only_bulk_rows_within_each_request(cold):
     layer.use_cann_prefill = layer.use_eager_prefill_fusions = layer.use_pd_decode = False
     layer.fuse_c8_prefill_window = layer.batch_verify_attention = False
     layer.latent_dim, layer.kv_storage_width = 512, C8_ROW_BYTES
-    layer.scale, layer.learnable_sink_param = 576**-0.5, torch.zeros(1)
+    layer.scale, layer.learnable_sink_param = 576**-0.5, torch.zeros(heads)
+    return layer, cache
+
+
+@pytest.mark.parametrize("cold", [False, True])
+def test_c8_full_recall_prefill_reuses_only_bulk_rows_within_each_request(cold):
+    # Two different page tables, two bulk tiles each, and one small tail.
+    rng = torch.Generator().manual_seed(77)
+    layer, cache = _c8_prefill_layer(rng, 1)
     layer._gather = Mock(wraps=layer._gather)
     first, total = (289, 577) if cold else (33, 65)
     meta = attention_backend.FlashAttentionMetadata(
@@ -1143,6 +1148,47 @@ def test_c8_full_recall_prefill_reuses_only_bulk_rows_within_each_request(cold):
     leading = [16 * i for i in range(16, 257, 16)] if cold else []
     assert old_reads == [*leading, 16 * 272, 16 * 288, 289, *leading, 16 * 272, 16 * 288]
     assert reads == [289, *leading, 289, 288, *leading]
+
+
+@pytest.mark.parametrize("heads", [4, 8])
+def test_tp8_prefill_shares_read_only_tiles_across_different_page_tables(monkeypatch, heads):
+    rng = torch.Generator().manual_seed(47)
+    layer, cache = _c8_prefill_layer(rng, heads)
+    if heads == 8:
+        layer.indexer, layer.window = None, 512
+    meta = attention_backend.FlashAttentionMetadata(
+        (0, 33), (545,), torch.tensor([[4, 1, 0, 2, 3]]), torch.arange(33), prefill_reqs=(True,)
+    )
+    query = torch.randn(33, heads, 576, generator=rng).bfloat16()
+    wv = torch.randn(heads, 512, 8, generator=rng).bfloat16()
+    saved = {}
+
+    def memoize(device, key, create):
+        if key not in saved:
+            saved[key] = create()
+        return saved[key]
+
+    monkeypatch.setattr(attention_backend, "reuse_prefill_metadata", memoize)
+    monkeypatch.setattr(attention_backend.triton_ops, "reuse_prefill_metadata", memoize)
+
+    def run(enabled):
+        layer.fuse_c8_qk = enabled
+        layer.topk_snapshot = torch.full((33, 545), -1)
+        out = torch.empty(33, heads, 8, dtype=torch.bfloat16)
+        attention_backend._attend_eager(layer, meta, cache, 128, query, None, None, query, wv, out)
+        return out.view(torch.int16), layer.topk_snapshot
+
+    run(True)
+    (tiles,) = [value for value in saved.values() if isinstance(value, tuple)]
+    original = [(mask.clone(), indices.clone()) for mask, indices in tiles]
+    meta.block_table = meta.block_table.flip(1)
+    reference, expected_mask = run(False)
+    actual, actual_mask = run(True)
+    assert torch.equal(actual, reference)
+    assert torch.equal(actual_mask, expected_mask)
+    for (mask, indices), (saved_mask, saved_indices) in zip(tiles, original, strict=True):
+        assert torch.equal(mask, saved_mask)
+        assert torch.equal(indices, saved_indices)
 
 
 def test_flash_backend_runtime_layout_contract():

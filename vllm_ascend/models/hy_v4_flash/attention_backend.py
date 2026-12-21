@@ -460,6 +460,22 @@ def _window_suffix_start(layer, query, cache, block_table, start, stop, seq_len,
     return stop
 
 
+def _full_recall_tiles(device, first, end):
+    """Share read-only causal candidates and gather indices, never KV or page tables."""
+
+    def build():
+        positions = logical_positions(0, end, device)
+        tiles = []
+        for lo in range(first, end, QUERY_CHUNK):
+            hi = min(lo + QUERY_CHUNK, end)
+            logical, visible = positions[lo:hi], positions[:hi]
+            selected = visible.expand(hi - lo, -1).masked_fill(visible > logical[:, None], -1)
+            tiles.append((selected, selected.clamp_min(0).flatten()))
+        return tuple(tiles)
+
+    return reuse_prefill_metadata(device, ("full_recall_tiles", first, end, QUERY_CHUNK), build)
+
+
 class _SparsePrefillAttention:
     """Collect C8 candidates and own the cache packing and backend dispatch for one request."""
 
@@ -674,6 +690,29 @@ def _attend_eager(
                 layer._gather(cache, block_table, block_size, history, slice(layer.kv_storage_width))
             )
         history_start = max(0, seq_len - num_queries + 1 - layer.window) if layer.indexer is None else 0
+        # Bound both int64 tables per TP8 forward stream by
+        # 2048 rows * (2048 full-recall + 512 SWA columns) * 16 bytes = 80 MiB.
+        tiles = None
+        if (
+            (full_recall_kv is not None or reuse_window)
+            and not layer.use_cann_prefill
+            and not layer.use_pd_decode
+            and layer.fuse_c8_qk
+            and query.dtype == torch.bfloat16
+            and cache.dtype == torch.uint8
+            and meta.query_start_loc[-1] <= BATCH_VERIFY_SPARSE_SHAPE[1]
+        ):
+            first = seq_len - num_queries
+            if reuse_window and (query.shape[1], layer.window) == BATCH_VERIFY_SWA_SHAPE:
+                tiles = triton_ops._window_geometry(
+                    hidden.device, first, num_queries, history_start, min(layer.window, seq_len), QUERY_CHUNK
+                )
+            elif (
+                full_recall_kv is not None
+                and query.shape[1] == BATCH_VERIFY_SPARSE_SHAPE[0]
+                and seq_len <= BATCH_VERIFY_SPARSE_SHAPE[1]
+            ):
+                tiles = _full_recall_tiles(hidden.device, first, seq_len)
         shared_kv = None
         if (
             reuse_window
@@ -683,7 +722,7 @@ def _attend_eager(
             # The sliding-window union is bounded by this step's query
             # count plus the window width, independent of the prefix length.
             shared_end = seq_len - (stop - loop_stop)
-            if batch_early_window:
+            if batch_early_window or tiles is not None:
                 shared_positions = logical_positions(history_start, shared_end, hidden.device)
             else:
                 shared_positions = torch.arange(history_start, shared_end, device=hidden.device)
@@ -715,7 +754,7 @@ def _attend_eager(
         end_position = seq_len - (stop - loop_stop)
         if use_cann_sparse or use_c8_indexer:
             prefill_logical = logical_positions(first_position, end_position, hidden.device)
-        elif reuse_window and not batch_early_window:
+        elif reuse_window and not batch_early_window and tiles is None:
             prefill_logical = torch.arange(first_position, end_position, device=hidden.device)
         else:
             prefill_logical = None
@@ -784,7 +823,17 @@ def _attend_eager(
             history_len = visible_len if verify else seq_len
             score_groups = may_score_groups and (history_len - 1) // layer.indexer.ratio > layer.indexer.budget
             scores = None
-            if shared_kv is not None and not score_groups and not reuse_window:
+            if tiles is not None:
+                selected, indices = tiles[(lo - start) // QUERY_CHUNK]
+                source = shared_kv
+                if full_recall_kv is not None and selected.numel() > MAX_FUSED_C8_READ_ROWS:
+                    source = full_recall_kv
+                if source is None:
+                    positions_to_read = indices.view_as(selected)
+                    kv_selected = layer._gather_attention_rows(cache, block_table, block_size, positions_to_read)
+                else:
+                    kv_selected = source.index_select(0, indices).view(*selected.shape, -1)
+            elif shared_kv is not None and not score_groups and not reuse_window:
                 first = max(0, visible_len - layer.window) if layer.indexer is None else 0
                 selected_slice = slice(first - history_start, visible_len - history_start)
                 selected = shared_positions[selected_slice].unsqueeze(0)
