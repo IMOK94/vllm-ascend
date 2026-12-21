@@ -51,6 +51,7 @@ from vllm_ascend.ops.triton.hy_v4_flash.c8_sparse_attention import (
 )
 from vllm_ascend.ops.triton.hy_v4_flash.gather_paged_field import copy_paged_cache_lanes, supports_paged_cache_copy
 from vllm_ascend.ops.triton.hy_v4_flash.indexpool_scores import select_pool_candidates, write_pool_scores
+from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import dequantize_c8_rows
 from vllm_ascend.ops.triton.hy_v4_flash.mla_utils import head_bmm as _head_bmm
 from vllm_ascend.utils import attention_calculation_stream, npu_stream_switch
 
@@ -651,6 +652,27 @@ def _attend_eager(
         )
         use_cann_sparse = layer.use_cann_prefill and fuse_sparse_prefill
         use_c8_indexer = all_prefill and layer.use_c8_prefill_li and is_prefill and may_score_groups
+        # A full-recall tile visits the whole visible prefix. Reuse the
+        # bulk reader's FP32 rows only within this request and layer if
+        # even the penultimate full tile exceeds the small fused reader.
+        # Keep that reader for short initial tiles and the partial tail.
+        full_recall_kv = None
+        if (
+            is_prefill
+            and layer.indexer is not None
+            and not may_score_groups
+            and layer.fuse_c8_qk
+            and not layer.use_cann_prefill
+            and not layer.use_pd_decode
+            and cache.dtype == torch.uint8
+            and num_queries >= 2 * QUERY_CHUNK
+            and seq_len <= MAX_FUSED_C8_READ_ROWS
+            and (seq_len - num_queries % QUERY_CHUNK - QUERY_CHUNK) * QUERY_CHUNK > MAX_FUSED_C8_READ_ROWS
+        ):
+            history = logical_positions(0, seq_len, hidden.device)
+            full_recall_kv = dequantize_c8_rows(
+                layer._gather(cache, block_table, block_size, history, slice(layer.kv_storage_width))
+            )
         history_start = max(0, seq_len - num_queries + 1 - layer.window) if layer.indexer is None else 0
         shared_kv = None
         if (
@@ -887,6 +909,9 @@ def _attend_eager(
                     continue
                 if fuse_sparse_prefill:
                     scores, kv_selected = layer.ops.gather_c8_qk(query[lo:hi], cache, block_table, block_size, selected)
+                elif full_recall_kv is not None and selected.numel() > MAX_FUSED_C8_READ_ROWS:
+                    indices = selected.clamp_min(0).flatten()
+                    kv_selected = full_recall_kv.index_select(0, indices).view(*selected.shape, -1)
                 elif shared_kv is None:
                     kv_selected = layer._gather_attention_rows(cache, block_table, block_size, selected.clamp_min(0))
                 else:

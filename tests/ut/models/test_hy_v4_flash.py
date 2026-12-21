@@ -618,6 +618,8 @@ def test_sparse_verification_preserves_indexpool_accuracy_boundary(monkeypatch, 
         updated_requests.append(request)
 
     monkeypatch.setattr(attention_backend, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={}))
+    # This CPU fixture exercises the PD path, which keys geometry by NPU stream.
+    monkeypatch.setattr(torch.npu, "current_stream", lambda device: SimpleNamespace(npu_stream=0))
     monkeypatch.setattr(attention_backend, "_update_decode_pool_batched", update_pool)
     monkeypatch.setattr(attention_backend, "_update_decode_pool", update_one)
     monkeypatch.setattr(attention_backend, "_compact_c8_context", compact)
@@ -1092,6 +1094,55 @@ def _decode_index_layer(cache, *, c8: bool):
     layer.decode_index_pages = None
     layer.decode_index_scales = None
     return layer
+
+
+@pytest.mark.parametrize("cold", [False, True])
+def test_c8_full_recall_prefill_reuses_only_bulk_rows_within_each_request(cold):
+    # Two different page tables, two bulk tiles each, and one small tail.
+    rng = torch.Generator().manual_seed(77)
+    rows = 6 * 128
+    cache = torch.cat(
+        (
+            torch.randn(rows, 512, generator=rng).to(torch.float8_e4m3fn).view(torch.uint8),
+            torch.randn(rows, 64, generator=rng).bfloat16().view(torch.uint8),
+            torch.rand(rows, 4, generator=rng).view(torch.uint8),
+        ),
+        dim=1,
+    )
+    layer = _decode_index_layer(cache, c8=True)
+    layer.use_cann_prefill = layer.use_eager_prefill_fusions = layer.use_pd_decode = False
+    layer.fuse_c8_prefill_window = layer.batch_verify_attention = False
+    layer.latent_dim, layer.kv_storage_width = 512, C8_ROW_BYTES
+    layer.scale, layer.learnable_sink_param = 576**-0.5, torch.zeros(1)
+    layer._gather = Mock(wraps=layer._gather)
+    first, total = (289, 577) if cold else (33, 65)
+    meta = attention_backend.FlashAttentionMetadata(
+        (0, first, total),
+        (289, 288),
+        torch.tensor([[4, 1, 0], [2, 5, 3]]),
+        torch.arange(total),
+        prefill_reqs=(True, True),
+    )
+    query = torch.randn(total, 1, 576, generator=rng)
+    wv = torch.randn(1, 512, 8, generator=rng)
+
+    def run(fused):
+        layer.fuse_c8_qk = fused
+        layer.topk_snapshot = torch.full((total, 289), -1)
+        layer._gather.reset_mock()
+        output = attention_backend._attend_eager(
+            layer, meta, cache, 128, query, None, None, query, wv, torch.empty(total, 1, 8)
+        )
+        reads = [call.args[3].numel() for call in layer._gather.call_args_list]
+        return output.view(torch.int32), layer.topk_snapshot, reads
+
+    reference, mask, old_reads = run(False)
+    actual, actual_mask, reads = run(True)
+    assert torch.equal(actual, reference)
+    assert torch.equal(actual_mask, mask)
+    leading = [16 * i for i in range(16, 257, 16)] if cold else []
+    assert old_reads == [*leading, 16 * 272, 16 * 288, 289, *leading, 16 * 272, 16 * 288]
+    assert reads == [289, *leading, 289, 288, *leading]
 
 
 def test_flash_backend_runtime_layout_contract():
