@@ -148,19 +148,19 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --seed 1024
     ```
 
-#### Experimental prefill isolation
+#### Experimental prefill isolation and bounded decoding
 
-To investigate greedy output changes under concurrent load, append this option to the single-node command above.
+Use `--scheduler-cls vllm_ascend.core.hy4_batch_scheduler.HY4BatchScheduler` with async scheduling on the FP8 HY4 Flash single-node service (EP, TP4 or TP8, DP1). Leave `--long-prefill-token-threshold` at zero and keep the scheduler and input token budgets equal. Use local KV or synchronous AscendStoreConnector. The single-token target graph also requires the paired vLLM scheduler change that preserves the unpadded last prompt token.
+
+The scheduler runs one prompt chunk per prefill step and allows a decode step after at most eight consecutive prefills. With a single decode capture size it serves at most that many ready requests at a time, giving older requests priority. With multiple sizes it batches ready decodes normally. Changing decode width can change greedy token IDs.
+
+For an accuracy check against a single-request reference, replace the compilation config with the following TP8 example and leave DFly at five speculative tokens.
 
 ```bash
---scheduler-cls vllm_ascend.core.hy4_batch_scheduler.HY4BatchScheduler
+--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1],"max_prefill_cudagraph_capture_tokens":192,"max_decode_cudagraph_capture_tokens":512}'
 ```
 
-Keep asynchronous scheduling enabled and leave `--long-prefill-token-threshold` at zero. This policy supports FP8 HY4 Flash with TP4 or TP8, EP and DP1 on NPU. Use local KV or the synchronous AscendStoreConnector configuration below.
-
-Each prefill step processes one prompt or chunk. Decode steps still batch ready requests, including DFly verification. After eight consecutive prefill steps the scheduler gives ready decodes a turn. Queued prompts may wait longer for the first token, and existing streams may experience longer gaps between tokens. Omit the option to restore normal scheduling.
-
-Isolating prefill does not guarantee identical results across decode batch sizes. Compare generated token IDs against serial requests on the same service at temperature zero. Check cold prompts, local hits and external reads separately. Measure first-token latency, inter-token latency and throughput before adopting this policy.
+This runs one request per decode step. Several requests can remain active and take turns. Expect longer waits between tokens under load. The prefill token limit above also affects MoE communication selection on 950. Match it to the reference deployment. Check the startup log for `HY4 fixed decode graph` and compare generated token IDs against serial cold requests for each cache path. Omit the scheduler option and restore the original capture sizes to resume normal batching.
 
 #### Experimental external prefix caching
 

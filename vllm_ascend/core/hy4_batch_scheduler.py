@@ -71,6 +71,24 @@ class HY4BatchScheduler(AsyncScheduler):
             self.MAX_PREFILL_STEPS,
         )
 
+    def _decode_group(self, ready: list[str]) -> set[str] | None:
+        width = self._decode_width
+        if not width or len(ready) <= 1:
+            return None
+
+        # Serve the oldest requests first. Only successful schedules advance
+        # the clock, even as the set of ready decodes changes.
+        ready.sort(key=lambda key: self._last_served.get(key, self.current_step))
+        if width > 1 and self.num_spec_tokens:
+            # vLLM clips the verification query at the model length. A clipped
+            # request must not force other requests off their uniform graph.
+            limit = self.max_model_len - self.num_sampled_tokens_per_step - (1 + self.num_spec_tokens)
+            full = [key for key in ready if self.requests[key].num_computed_tokens <= limit]
+            if not full or full[0] != ready[0]:
+                return {ready[0]}
+            ready = full
+        return set(ready[:width])
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if self.pause_state == PauseState.PAUSED_ALL:
             return super().schedule(throttle_prefills=throttle_prefills)
@@ -100,12 +118,7 @@ class HY4BatchScheduler(AsyncScheduler):
         # eligibility are visible to the parent scheduler. The cadence gate
         # also prevents a blocked admission from latching the idle-step cache
         # while deferred decodes still have work.
-        selected = None
-        if not prefill and self._decode_width and len(ready) > self._decode_width:
-            # Serve the oldest requests first, even as the set of ready
-            # decodes changes. Only successful schedules advance the clock.
-            ready.sort(key=lambda key: self._last_served.get(key, self.current_step))
-            selected = set(ready[: self._decode_width])
+        selected = None if prefill else self._decode_group(ready)
         postponed = []
         after_step = self.current_step + 2
         try:

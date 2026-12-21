@@ -65,6 +65,15 @@ class TestHY4BatchScheduler(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fixed decode width"):
             self.scheduler(grid=[1025])
 
+    def test_clip_near_context_limit_separately(self):
+        scheduler = self.scheduler(512, 576, 704, grid=[4])
+        scheduler.num_spec_tokens = 5
+        limit = scheduler.max_model_len - scheduler.num_sampled_tokens_per_step
+        for req, left in zip(scheduler.requests.values(), [6, 4, 20]):
+            req.num_computed_tokens = limit - left
+        self.assertEqual(scheduler._decode_group(["id-1", "id-2", "id-3"]), {"id-1", "id-3"})
+        self.assertEqual(scheduler._decode_group(["id-2", "id-1", "id-3"]), {"id-2"})
+
     def test_multisize_grid_keeps_default_decode_behavior(self):
         scheduler = self.scheduler(512, 576, 704, grid=[1, 2])
         for _ in range(3):
