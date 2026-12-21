@@ -162,6 +162,22 @@ For an accuracy check against a single-request reference, replace the compilatio
 
 This runs one request per decode step. Several requests can remain active and take turns. Expect longer waits between tokens under load. The prefill token limit above also affects MoE communication selection on 950. Match it to the reference deployment. Check the startup log for `HY4 fixed decode graph` and compare generated token IDs against serial cold requests for each cache path. Omit the scheduler option and restore the original capture sizes to resume normal batching.
 
+##### Paired decoding on TP8
+
+For the 950DT FP8 setup above, use the same prefill isolation scheduler with these replacements. Keep the prefix cache, V2 runner, async scheduling, EP, 128-token blocks and 4096-token prefill budget. Remove any previous speculative and compilation config flags before adding these flags.
+
+```bash
+--max-num-seqs 64 \
+--max-num-active-seqs 2 \
+--scheduler-cls vllm_ascend.core.hy4_batch_scheduler.HY4BatchScheduler \
+--speculative-config '{"method":"dfly","num_speculative_tokens":2}' \
+--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[2],"max_prefill_cudagraph_capture_tokens":192,"max_decode_cudagraph_capture_tokens":512}'
+```
+
+A full target verification step now contains two requests, each with a current token and two draft tokens. This preserves the six physical rows of the single-request DFly 5 graph. A lone request uses padding and can finish without waiting for a partner. The separate one-token prompt tail graph still handles exact prefix hits. The admission limit keeps excess requests queued so a burst of prefills cannot repeatedly interrupt all active decodes. This can delay the first token, particularly for long answers. The single-request profile can also accept more tokens per verification step.
+
+Check for `HY4 fixed decode graph: at most 2 requests per step` at startup. To verify actual batching, match request IDs at the target runner before sampling. Two live IDs and four draft tokens must correspond to six target rows in a full step. A padded graph alone does not establish that two requests ran together. Compare greedy token IDs with the one-request reference under the intended sampling, hardware and cache settings. Equal graph sizes cannot guarantee identical answers for all workloads. To revert, restore five drafts and the single-request capture size above and remove the active-request limit.
+
 #### Experimental external prefix caching
 
 To test whole-block reuse on the single-node service, configure a dedicated Mooncake Store, set `MOONCAKE_CONFIG_PATH` to its local configuration file and append the following argument to the command above.

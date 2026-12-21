@@ -34,6 +34,19 @@ class TestHY4BatchScheduler(unittest.TestCase):
             self.assertEqual(scheduler.schedule().num_scheduled_tokens, {f"id-{i}": n})
         self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-1": 1, "id-2": 1, "id-3": 1})
 
+    def test_pair_two_three_row_verifications_with_a_waiting_prompt(self):
+        scheduler = self.scheduler(512, 576, 704, grid=[2])
+        scheduler.num_spec_tokens = 2
+        scheduler.max_num_active_reqs = 2
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-1": 512})
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-2": 576})
+        step = scheduler.schedule()
+        self.assertEqual(step.num_scheduled_tokens, {"id-1": 3, "id-2": 3})
+        self.assertEqual(step.total_num_scheduled_tokens, 6)
+        drafts = {key: len(tokens) for key, tokens in step.scheduled_spec_decode_tokens.items()}
+        self.assertEqual(drafts, {"id-1": 2, "id-2": 2})
+        self.assertEqual([r.request_id for r in scheduler.waiting], ["id-3"])
+
     def test_rotate_decodes_on_a_single_capture_size(self):
         scheduler = self.scheduler(512, 576, 704, 640, grid=[2])
         for i in range(4):
