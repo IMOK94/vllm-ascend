@@ -1050,13 +1050,16 @@ class FlashEngram(nn.Module):
             x = (x * inverse * gamma).to(hidden.dtype)
         x = x.flatten(1)
         gate_scale = self.hidden_size**-0.5
-        # This TP4 message range keeps the BF16 collective's tested reduction order.
+        # Keep the TP4 packing window for both the suffix and its full
+        # prefill. A long prompt used separate BF16 reductions even when
+        # the remaining rows alone would qualify for a packed projection.
         packed_projection = (
             use_fused
             and self._packed_kv_weight is not None
             and x.dtype is torch.bfloat16
             and x.is_contiguous()
             and 64 <= x.shape[0] <= 1024
+            and prefill_reference_tokens <= 1024
         )
         if packed_projection:
             projected = nn.functional.linear(x, self._packed_kv_weight, self._packed_kv_bias)

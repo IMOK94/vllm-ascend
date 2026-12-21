@@ -2101,7 +2101,8 @@ def test_decode_lookup_uses_one_route_for_hash_storage_and_gather(monkeypatch, t
 
 
 @pytest.mark.parametrize("mask", [(True,), (True, True), (False,), (True, False), ()])
-def test_apc_reference_length_is_limited_to_pure_hy4_prefills(monkeypatch, mask):
+@pytest.mark.parametrize("tp", [2, 4, 8])
+def test_apc_reference_length_is_limited_to_pure_hy4_prefills(monkeypatch, mask, tp):
     monkeypatch.setattr("vllm_ascend.models.hy_v4_flash.config.is_950", lambda: True)
     config = SimpleNamespace(
         speculative_config=None,
@@ -2111,7 +2112,7 @@ def test_apc_reference_length_is_limited_to_pure_hy4_prefills(monkeypatch, mask)
         model_config=SimpleNamespace(
             quantization="fp8", hf_text_config=SimpleNamespace(model_type="hy_v4_flash", num_experts_per_tok=16)
         ),
-        parallel_config=SimpleNamespace(tensor_parallel_size=8, data_parallel_size=1, enable_expert_parallel=True),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp, data_parallel_size=1, enable_expert_parallel=True),
     )
     n = len(mask)
     meta = SimpleNamespace(
@@ -2124,7 +2125,7 @@ def test_apc_reference_length_is_limited_to_pure_hy4_prefills(monkeypatch, mask)
         slot_mapping=torch.arange(n * 127),
     )
     builder = attention_backend.FlashMetadataBuilder(None, ["attn"], config, torch.device("cpu"))
-    expected = min(2047 * n, 3072) if mask and all(mask) else 0
+    expected = min(2047 * n, 3072) if tp in (4, 8) and mask and all(mask) else 0
     assert builder.build(0, meta).prefill_reference_tokens == expected
     assert builder.build_for_cudagraph_capture(meta).prefill_reference_tokens == 0
     config.parallel_config.data_parallel_size = 2
@@ -2132,6 +2133,67 @@ def test_apc_reference_length_is_limited_to_pure_hy4_prefills(monkeypatch, mask)
     assert other.build(0, meta).prefill_reference_tokens == 0
     meta.seq_lens_cpu.fill_(127)
     assert builder.build(0, meta).prefill_reference_tokens == 0
+
+
+def test_hy4_prefix_router_dispatches_only_real_tokens(monkeypatch):
+    from vllm_ascend.models.hy_v4_flash import model
+
+    batch = SimpleNamespace(prefill_reference_tokens=2047)
+    monkeypatch.setattr(model, "get_flash_attention_metadata", lambda: batch)
+    module = model.AscendFlashMoE.__new__(model.AscendFlashMoE)
+    torch.nn.Module.__init__(module)
+    hidden = torch.arange(127 * 8).view(127, 8).bfloat16()
+
+    def gate(data):
+        assert data.shape == (2047, 8)
+        assert torch.equal(data[-127:], hidden)
+        return data[:, :4].float(), None
+
+    def experts(*, hidden_states, router_logits):
+        assert hidden_states is hidden
+        assert torch.equal(router_logits, hidden[:, :4].float())
+        return hidden_states
+
+    module.gate = gate
+    module.experts = experts
+    module.combine_output_norm = lambda rows: rows + 1
+    assert torch.equal(module(hidden), hidden + 1)
+
+
+@pytest.mark.parametrize("count", [1, 127, 128])
+def test_hy4_projection_padding_is_private_to_operator(count):
+    rows = torch.arange(count * 16).reshape(count, 16).bfloat16()
+    batch = SimpleNamespace(prefill_reference_tokens=count + 1920)
+    padded = attention_backend.pad_prefix_rows(rows, batch)
+    assert padded.shape == (batch.prefill_reference_tokens, rows.shape[1])
+    assert torch.equal(padded[-count:], rows)
+    assert padded[:-count].count_nonzero().item() == 0
+    assert attention_backend.pad_prefix_rows(rows, None) is rows
+    assert attention_backend.pad_prefix_rows(rows, SimpleNamespace(prefill_reference_tokens=0)) is rows
+
+
+@pytest.mark.parametrize("reference,count", [(2047, 127), (2048, 128), (0, 1), (128, 128), (4097, 1)])
+def test_prefix_ihc_preserves_true_rows_and_residual(monkeypatch, reference, count):
+    from vllm_ascend.models.hy_v4_flash import model
+
+    batch = SimpleNamespace(prefill_reference_tokens=reference)
+    monkeypatch.setattr(model, "get_flash_attention_metadata", lambda: batch)
+    layer = model.AscendFlashHCLayer.__new__(model.AscendFlashHCLayer)
+    torch.nn.Module.__init__(layer)
+    layer.enable_ihc = True
+    hidden = torch.arange(count * 8).view(count, 2, 4).bfloat16()
+
+    def project(x):
+        assert x.shape[0] == (reference if count < reference <= 4096 else count)
+        assert not x[:-count].count_nonzero()
+        assert torch.equal(x[-count:], hidden)
+        return x[:, 0].clone(), x[:, :, 0].float()
+
+    layer.hc_pre = project
+    reduced, gates, residual = layer.pre(hidden)
+    assert torch.equal(reduced, hidden[:, 0])
+    assert torch.equal(gates, hidden[:, :, 0].float())
+    assert residual is hidden
 
 
 @pytest.mark.parametrize("precise", [False, True])

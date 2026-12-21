@@ -80,7 +80,7 @@ from vllm_ascend.quantization.methods.w8a8.w8a8_mxfp8 import AscendW8A8MXFP8Dyna
 from vllm_ascend.quantization.utils import DynamicMXQuantScaleAlg
 from vllm_ascend.utils import attention_calculation_stream, maybe_trans_nz, npu_stream_switch
 
-from .attention_backend import FlashAttentionBackend, FlashAttentionImpl, get_flash_attention_metadata
+from .attention_backend import FlashAttentionBackend, FlashAttentionImpl, get_flash_attention_metadata, pad_prefix_rows
 from .attention_backend import FlashAttentionMetadata as FlashAttentionMetadata
 from .attention_backend import FlashMetadataBuilder as FlashMetadataBuilder
 
@@ -1256,7 +1256,13 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             gated = self._gate_quantized_input(out, gate, native_decode=native_decode)
         else:
             gated = out * gate
-        output = self.o_proj(gated)[0]
+        # A short suffix can switch projection tiling even when the paged
+        # attention result is identical on every rank. Restore the row
+        # count for this projection only, then discard the leading rows.
+        projected_input = gated if fuse_gate else pad_prefix_rows(gated, meta)
+        output = self.o_proj(projected_input)[0]
+        if projected_input is not gated:
+            output = output[-gated.shape[0] :]
         if self.sequence_parallel_output:
             output = sp_reduce_scatter(output)
         return self.post_proj_norm(output) if self.post_proj_norm is not None else output

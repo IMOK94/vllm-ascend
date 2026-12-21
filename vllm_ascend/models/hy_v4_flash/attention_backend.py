@@ -72,6 +72,14 @@ class FlashAttentionMetadata:
     prefill_reference_tokens: int = 0
 
 
+def pad_prefix_rows(x: torch.Tensor, metadata: FlashAttentionMetadata | None) -> torch.Tensor:
+    """Match the cold NPU reduction shape without extending any logical sequence."""
+    rows = getattr(metadata, "prefill_reference_tokens", 0)
+    if x.ndim not in (2, 3) or not 0 < x.shape[0] < rows <= 4096:
+        return x
+    return torch.nn.functional.pad(x, (0, 0) * (x.ndim - 1) + (rows - x.shape[0], 0))
+
+
 def get_flash_attention_metadata(layer_name: str | None = None) -> FlashAttentionMetadata | None:
     if not is_forward_context_available():
         return None
