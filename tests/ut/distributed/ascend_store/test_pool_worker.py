@@ -2264,6 +2264,28 @@ class TestKVPoolWorkerRegisterAndTransfer(unittest.TestCase):
                 self.assertEqual(stats.data["load_get_keys"], 1)
                 self.assertEqual(len(stats.data["load_get_duration_seconds"]), 1)
 
+    def test_shared_bulk_get_waits_once_before_copy(self):
+        worker = make_worker(self, kv_role="kv_both", extra_config={"load_async": False})
+        operations = MagicMock()
+        worker.shared_pool = SimpleNamespace(layerwise=False, start_load=operations.start_load)
+        hit = SimpleNamespace(load_spec=SimpleNamespace(can_load=True))
+        metadata = SimpleNamespace(requests=[SimpleNamespace(load_spec=None), hit, hit])
+        with patch.object(torch.npu, "current_stream", return_value=operations):
+            worker.start_load_kv(metadata)
+        self.assertEqual(operations.method_calls, [call.synchronize(), call.start_load(metadata)])
+
+    def test_shared_get_skips_bulk_wait_when_not_needed(self):
+        for layerwise, can_load in ((True, True), (False, False), (False, None)):
+            with self.subTest(layerwise=layerwise, can_load=can_load):
+                worker = make_worker(self, kv_role="kv_both", extra_config={"load_async": False})
+                operations = MagicMock()
+                worker.shared_pool = SimpleNamespace(layerwise=layerwise, start_load=operations.start_load)
+                spec = None if can_load is None else SimpleNamespace(can_load=can_load)
+                metadata = SimpleNamespace(requests=[SimpleNamespace(load_spec=spec)])
+                with patch.object(torch.npu, "current_stream", return_value=operations):
+                    worker.start_load_kv(metadata)
+                self.assertEqual(operations.method_calls, [call.start_load(metadata)])
+
     def test_start_load_kv_sync_uses_only_locally_projected_groups(self):
         worker = make_worker(self, extra_config={"load_async": False})
         worker.grouped_block_size = [16, 16]
