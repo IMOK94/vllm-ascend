@@ -1167,14 +1167,14 @@ def test_c8_full_recall_prefill_reuses_only_bulk_rows_within_each_request(cold):
     assert reads == [289, *leading, 289, 288, *leading]
 
 
-@pytest.mark.parametrize("heads", [4, 8])
-def test_tp8_prefill_shares_read_only_tiles_across_different_page_tables(monkeypatch, heads):
+@pytest.mark.parametrize("heads,first", [(4, 512), (8, 510), (8, 511), (8, 512)])
+def test_tp8_prefill_shares_read_only_tiles_across_different_page_tables(monkeypatch, heads, first):
     rng = torch.Generator().manual_seed(47)
     layer, cache = _c8_prefill_layer(rng, heads)
     if heads == 8:
         layer.indexer, layer.window = None, 512
     meta = attention_backend.FlashAttentionMetadata(
-        (0, 33), (545,), torch.tensor([[4, 1, 0, 2, 3]]), torch.arange(33), prefill_reqs=(True,)
+        (0, 33), (first + 33,), torch.tensor([[4, 1, 0, 2, 3]]), torch.arange(33), prefill_reqs=(True,)
     )
     query = torch.randn(33, heads, 576, generator=rng).bfloat16()
     wv = torch.randn(heads, 512, 8, generator=rng).bfloat16()
@@ -1187,8 +1187,16 @@ def test_tp8_prefill_shares_read_only_tiles_across_different_page_tables(monkeyp
 
     monkeypatch.setattr(attention_backend, "reuse_prefill_metadata", memoize)
     monkeypatch.setattr(attention_backend.triton_ops, "reuse_prefill_metadata", memoize)
+    calls = []
+
+    def observe(q, latent, selected, sink, scale, *, all_valid=False):
+        calls.append((q.dtype, q.untyped_storage().data_ptr(), all_valid))
+        return attention_ops.mla_attention_probs(q, latent, selected, sink, scale, all_valid=all_valid)
+
+    monkeypatch.setattr(attention, "mla_attention_probs", observe)
 
     def run(enabled):
+        calls.clear()
         layer.fuse_c8_qk = enabled
         layer.topk_snapshot = torch.full((33, 545), -1)
         out = torch.empty(33, heads, 8, dtype=torch.bfloat16)
@@ -1200,12 +1208,76 @@ def test_tp8_prefill_shares_read_only_tiles_across_different_page_tables(monkeyp
     original = [(mask.clone(), indices.clone()) for mask, indices in tiles]
     meta.block_table = meta.block_table.flip(1)
     reference, expected_mask = run(False)
+    assert not any(skip for _, _, skip in calls)
     actual, actual_mask = run(True)
+    # Both full recall and SWA share one FP32 query across two tiles and a
+    # one-row tail. Only SWA may elide the mask, starting at position 511.
+    assert all(dtype == torch.float32 for dtype, _, _ in calls)
+    assert len({address for _, address, _ in calls}) == 1
+    assert [skip for _, _, skip in calls] == [heads == 8 and first + i >= 511 for i in (0, 16, 32)]
     assert torch.equal(actual, reference)
     assert torch.equal(actual_mask, expected_mask)
     for (mask, indices), (saved_mask, saved_indices) in zip(tiles, original, strict=True):
         assert torch.equal(mask, saved_mask)
         assert torch.equal(indices, saved_indices)
+
+
+@pytest.mark.parametrize(
+    "rows,prefix,requests,cached",
+    [(2049, 0, 1, True), (4096, 4096, 1, True), (4097, 0, 1, False), (2048, 0, 2, False)],
+)
+def test_tp8_long_window_prefill_reuses_only_bounded_geometry(monkeypatch, rows, prefix, requests, cached):
+    # Keep the production index sizes, but use one scalar per KV row instead
+    # of materializing long-context attention scores or 576-wide KV gathers.
+    layer, cache = _c8_prefill_layer(torch.Generator().manual_seed(73), 8)
+    layer.indexer, layer.window, layer.fuse_c8_qk, layer.topk_snapshot = None, 512, True, None
+    count = requests * rows
+    meta = attention_backend.FlashAttentionMetadata(
+        tuple(range(0, count + 1, rows)),
+        (prefix + rows,) * requests,
+        torch.zeros(requests, 1, dtype=torch.int32),
+        torch.arange(count),
+        prefill_reqs=(True,) * requests,
+    )
+    query = torch.zeros(count, 8, 1, dtype=torch.bfloat16)
+    saved = {}
+    seen = []
+
+    def memoize(device, key, create):
+        if key not in saved:
+            saved[key] = create()
+        return saved[key]
+
+    def gather(cache, table, block_size, positions):
+        return positions[:, None] + table[0]
+
+    def attend(q, selected, kv, wv, *, all_valid, **kwargs):
+        start = prefix + len(seen) % ((rows + 15) // 16) * 16
+        assert all_valid == (cached and start >= 511)
+        if start == prefix or start + len(q) == prefix + rows:
+            expected = attention_ops.window_candidates(torch.arange(start, start + len(q)), 512)
+            assert torch.equal(selected, expected)
+            assert torch.equal(kv[..., 0], expected.clamp_min(0) + meta.block_table[0, 0])
+        seen.append(selected.data_ptr())
+        return q
+
+    monkeypatch.setattr(attention_ops, "reuse_prefill_metadata", memoize)
+    monkeypatch.setattr(layer, "_gather_attention_rows", gather)
+    monkeypatch.setattr(layer, "_attend_decoded", attend)
+
+    def run(page):
+        seen.clear()
+        meta.block_table.fill_(page)
+        attention_backend._attend_eager(
+            layer, meta, cache, 128, query, None, None, query, None, torch.empty_like(query)
+        )
+        return tuple(seen)
+
+    original = run(0)
+    assert len(original) == requests * ((rows + 15) // 16)
+    assert sum(key[0] == "early_swa" for key in saved) == int(cached)
+    if cached:
+        assert run(7) == original
 
 
 def test_flash_backend_runtime_layout_contract():

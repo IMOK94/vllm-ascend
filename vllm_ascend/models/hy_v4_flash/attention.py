@@ -1691,6 +1691,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         scores=None,
         query_fp32=None,
         fuse_prefill_logits=False,
+        all_valid=False,
     ):
         if isinstance(kv_selected, (PackedC8KV, tuple)):
             context = mla_context(
@@ -1728,6 +1729,7 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
                 selected,
                 self.learnable_sink_param,
                 self.scale,
+                all_valid=all_valid,
             )
         values = kv_selected[..., : self.latent_dim].float()
         if split_pv:

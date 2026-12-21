@@ -225,10 +225,11 @@ def window_candidates(positions, window):
     return (positions[:, None] + offsets).clamp_min(-1)
 
 
-def mla_attention_probs(query, latent, candidates, sink, scale):
+def mla_attention_probs(query, latent, candidates, sink, scale, *, all_valid=False):
     # The sink contributes a logit and a zero-valued vector.
     scores = torch.bmm(query.float(), latent.float().transpose(1, 2)) * scale
-    scores.masked_fill_(candidates[:, None, :] < 0, -torch.inf)
+    if not all_valid:
+        scores.masked_fill_(candidates[:, None, :] < 0, -torch.inf)
     sink_logits = sink.view(1, -1, 1).expand(query.shape[0], -1, -1)
     probs = torch.cat((scores, sink_logits), dim=-1).softmax(dim=-1)[..., :-1]
     return probs

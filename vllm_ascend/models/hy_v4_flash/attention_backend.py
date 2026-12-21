@@ -135,6 +135,9 @@ _DECODE_REQUEST_TILE = 8
 # Validated paged QLI width, independent of the compact attention verification shape.
 PAGED_C8_MAX_QUERIES = 7
 
+# Two int64 SWA tables at width 512 occupy at most 32 MiB for one request.
+_MAX_SINGLE_SWA_PREFILL_ROWS = 4096
+
 
 def _request_tiles(batch):
     for first in range(0, batch, _DECODE_REQUEST_TILE):
@@ -690,9 +693,11 @@ def _attend_eager(
                 layer._gather(cache, block_table, block_size, history, slice(layer.kv_storage_width))
             )
         history_start = max(0, seq_len - num_queries + 1 - layer.window) if layer.indexer is None else 0
-        # Bound both int64 tables per TP8 forward stream by
-        # 2048 rows * (2048 full-recall + 512 SWA columns) * 16 bytes = 80 MiB.
+        # At most 80 MiB of int64 indices per stream up to 2048 rows.
+        # Longer single requests can still reuse the fixed-width SWA tiles
+        # without retaining a quadratic full-recall table.
         tiles = None
+        total_rows = meta.query_start_loc[-1]
         if (
             (full_recall_kv is not None or reuse_window)
             and not layer.use_cann_prefill
@@ -700,7 +705,10 @@ def _attend_eager(
             and layer.fuse_c8_qk
             and query.dtype == torch.bfloat16
             and cache.dtype == torch.uint8
-            and meta.query_start_loc[-1] <= BATCH_VERIFY_SPARSE_SHAPE[1]
+            and (
+                total_rows <= BATCH_VERIFY_SPARSE_SHAPE[1]
+                or (reuse_window and len(meta.seq_lens) == 1 and total_rows <= _MAX_SINGLE_SWA_PREFILL_ROWS)
+            )
         ):
             first = seq_len - num_queries
             if reuse_window and (query.shape[1], layer.window) == BATCH_VERIFY_SWA_SHAPE:
@@ -749,7 +757,9 @@ def _attend_eager(
                 shared_kv = triton_ops.gather_c8_rows(cache, block_table, block_size, shared_positions)
             else:
                 shared_kv = layer._gather_attention_rows(cache, block_table, block_size, shared_positions)
-        prefill_query = query[start:loop_stop].float() if reuse_window else None
+        # Cast once per layer/request, preserving the original BF16 tensor
+        # for the output dtype and the same QK/PV tile boundaries.
+        prefill_query = query[start:loop_stop].float() if reuse_window or tiles is not None else None
         first_position = seq_len - num_queries
         end_position = seq_len - (stop - loop_stop)
         if use_cann_sparse or use_c8_indexer:
@@ -974,8 +984,11 @@ def _attend_eager(
                 kv_selected,
                 wv,
                 scores=scores,
-                query_fp32=cast(torch.Tensor, prefill_query)[lo - start : hi - start] if reuse_window else None,
+                query_fp32=prefill_query[lo - start : hi - start] if prefill_query is not None else None,
                 fuse_prefill_logits=early_fusion and reuse_window,
+                # An SWA tile starting at window - 1 or later has no
+                # negative candidate, including a shorter final tile.
+                all_valid=tiles is not None and reuse_window and visible_len - (hi - lo) >= layer.window - 1,
             )
             write_output(lo, hi, value)
         if loop_stop < stop:
