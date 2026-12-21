@@ -148,6 +148,20 @@ For standard `vllm serve` arguments, refer to [Serving Arguments](https://docs.v
         --seed 1024
     ```
 
+#### Experimental prefill isolation
+
+To investigate greedy output changes under concurrent load, append this option to the single-node command above.
+
+```bash
+--scheduler-cls vllm_ascend.core.hy4_batch_scheduler.HY4BatchScheduler
+```
+
+Keep asynchronous scheduling enabled and leave `--long-prefill-token-threshold` at zero. This policy supports FP8 HY4 Flash with TP4 or TP8, EP and DP1 on NPU. Use local KV or the synchronous AscendStoreConnector configuration below.
+
+Each prefill step processes one prompt or chunk. Decode steps still batch ready requests, including DFly verification. After eight consecutive prefill steps the scheduler gives ready decodes a turn. Queued prompts may wait longer for the first token, and existing streams may experience longer gaps between tokens. Omit the option to restore normal scheduling.
+
+Isolating prefill does not guarantee identical results across decode batch sizes. Compare generated token IDs against serial requests on the same service at temperature zero. Check cold prompts, local hits and external reads separately. Measure first-token latency, inter-token latency and throughput before adopting this policy.
+
 #### Experimental external prefix caching
 
 To test whole-block reuse on the single-node service, configure a dedicated Mooncake Store, set `MOONCAKE_CONFIG_PATH` to its local configuration file and append the following argument to the command above.
