@@ -38,10 +38,12 @@ class HY4BatchScheduler(AsyncScheduler):
             raise ValueError(
                 "HY4BatchScheduler requires HY4 Flash FP8 on NPU, TP4/8, EP, DP1, PP1, PCP1 and async scheduling"
             )
+        if config.scheduler_config.long_prefill_token_threshold:
+            raise ValueError("HY4BatchScheduler requires long_prefill_token_threshold=0 to preserve chunk sizes")
         transfer = config.kv_transfer_config
         if transfer is not None and (
             transfer.kv_connector != "AscendStoreConnector"
-            or (transfer.kv_connector_extra_config or {}).get("load_async", True)
+            or (transfer.kv_connector_extra_config or {}).get("load_async", False)
         ):
             raise ValueError("HY4BatchScheduler supports local KV or synchronous AscendStoreConnector only")
         self._consecutive_prefills = 0
