@@ -1116,6 +1116,9 @@ class KVPoolScheduler(BaseKVPoolScheduler):
             hy4_whole_pages = (
                 self._discard_partial_chunks and getattr(self.hf_config, "model_type", None) == "hy_v4_flash"
             )
+            layout_limit = getattr(request, "prefill_cache_hit_limit", None)
+            if hy4_whole_pages and isinstance(layout_limit, int):
+                token_len = min(token_len, layout_limit)
             if len(self.cacheable_group_ids) != len(self.original_block_size) or hy4_whole_pages:
                 # Private compressor state is also rebuilt from a whole token page.
                 token_len = self._floor_to_cache_transfer_granularity(min(token_len, max(num_prompt_tokens - 1, 0)))

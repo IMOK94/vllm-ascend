@@ -2127,6 +2127,13 @@ def test_apc_reference_length_is_limited_to_pure_hy4_prefills(monkeypatch, mask,
     builder = attention_backend.FlashMetadataBuilder(None, ["attn"], config, torch.device("cpu"))
     expected = min(2047 * n, 3072) if tp in (4, 8) and mask and all(mask) else 0
     assert builder.build(0, meta).prefill_reference_tokens == expected
+    if n == 1 and expected:
+        for length, rows in ((3072, 3072), (3199, 0), (5119, 2047)):
+            meta.seq_lens_cpu.fill_(length)
+            meta.seq_lens.fill_(length)
+            assert builder.build(0, meta).prefill_reference_tokens == rows
+        meta.seq_lens_cpu.fill_(2047)
+        meta.seq_lens.fill_(2047)
     assert builder.build_for_cudagraph_capture(meta).prefill_reference_tokens == 0
     config.parallel_config.data_parallel_size = 2
     other = attention_backend.FlashMetadataBuilder(None, ["attn"], config, torch.device("cpu"))

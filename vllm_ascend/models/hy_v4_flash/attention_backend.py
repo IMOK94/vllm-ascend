@@ -156,7 +156,9 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetadata]):
         reference_tokens = 0
         if self._prefix_prefill_limit and prefill_reqs and all(prefill_reqs):
             # Include existing prefixes for operator selection, bounded by one prefill chunk.
-            full_batch = min(sum(seq_lens), self._prefix_prefill_limit)
+            limit = self._prefix_prefill_limit
+            # Preserve the cold shape of the last, possibly partial, chunk.
+            full_batch = (seq_lens[0] - 1) % limit + 1 if len(seq_lens) == 1 else min(sum(seq_lens), limit)
             if full_batch > query_starts[-1]:
                 reference_tokens = full_batch
         return FlashAttentionMetadata(

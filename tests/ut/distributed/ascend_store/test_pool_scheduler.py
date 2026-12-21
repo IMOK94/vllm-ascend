@@ -804,6 +804,17 @@ class TestKVPoolScheduler(unittest.TestCase):
                 lookup.assert_not_called()
                 self.assertNotIn("r1", scheduler.load_specs)
 
+        for n, limit, hit in ((384, 0, 0), (513, 449, 384), (2049, 2047, 1920), (4097, 4096, 4096)):
+            with self.subTest(prompt=n, limit=limit):
+                request = self._make_lookup_request(prompt_tokens=n, num_tokens=n, num_hashes=n // 128)
+                request.prefill_cache_hit_limit = limit
+                lookup.reset_mock()
+                self.assertEqual(scheduler.get_num_new_matched_tokens(request, 0), (hit, False))
+                if hit:
+                    self.assertEqual(lookup.call_args.args[0], hit)
+                else:
+                    lookup.assert_not_called()
+
     @patch("vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler.LookupKeyClient")
     def test_get_num_new_matched_tokens_all_hit(self, mock_client_cls):
         config = self._make_config(block_size=16)
