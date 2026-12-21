@@ -5,11 +5,11 @@ import unittest
 from unittest.mock import patch
 
 from tests.ut.distributed.kv_transfer import kv_connector_utils as fixtures
-from vllm_ascend.core.hy4_batch_scheduler import HY4BatchScheduler
+from vllm_ascend.core.hy4_batch_scheduler import HY4BatchScheduler, HY4InterleavedScheduler
 
 
 class TestHY4BatchScheduler(unittest.TestCase):
-    def scheduler(self, *lengths, threshold=0, grid=None, budget=None):
+    def scheduler(self, *lengths, threshold=0, grid=None, budget=None, cls=HY4BatchScheduler):
         cfg = fixtures.create_vllm_config(max_num_batched_tokens=1024, block_size=128)
         cfg.kv_transfer_config = None
         cfg.device_config.device_type = "npu"
@@ -21,7 +21,7 @@ class TestHY4BatchScheduler(unittest.TestCase):
         cfg.scheduler_config.long_prefill_token_threshold = threshold
         cfg.scheduler_config.max_num_scheduled_tokens = budget
         cfg.compilation_config.decode_cudagraph_capture_request_sizes = grid
-        with patch.object(fixtures, "Scheduler", HY4BatchScheduler):
+        with patch.object(fixtures, "Scheduler", cls):
             scheduler = fixtures.create_scheduler(cfg)
         for i, n in enumerate(lengths, start=1):
             scheduler.add_request(fixtures.create_request(i, num_tokens=n, block_size=128))
@@ -46,6 +46,23 @@ class TestHY4BatchScheduler(unittest.TestCase):
         drafts = {key: len(tokens) for key, tokens in step.scheduled_spec_decode_tokens.items()}
         self.assertEqual(drafts, {"id-1": 2, "id-2": 2})
         self.assertEqual([r.request_id for r in scheduler.waiting], ["id-3"])
+
+    def test_interleave_only_after_two_requests_are_ready(self):
+        scheduler = self.scheduler(512, 576, 704, 640, grid=[2], cls=HY4InterleavedScheduler)
+        scheduler.num_spec_tokens = 2
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-1": 512})
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-2": 576})
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-1": 3, "id-2": 3})
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-3": 704})
+        served = scheduler.schedule().num_scheduled_tokens
+        self.assertEqual(sorted(served.values()), [3, 3])
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-4": 640})
+        self.assertIn("id-3", scheduler.schedule().num_scheduled_tokens)
+
+    def test_interleaved_fallback_preserves_other_capture_sizes(self):
+        scheduler = self.scheduler(512, 576, 704, 640, grid=[1], cls=HY4InterleavedScheduler)
+        for index in range(4):
+            self.assertEqual(list(scheduler.schedule().num_scheduled_tokens), [f"id-{index + 1}"])
 
     def test_rotate_decodes_on_a_single_capture_size(self):
         scheduler = self.scheduler(512, 576, 704, 640, grid=[2])

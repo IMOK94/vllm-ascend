@@ -89,6 +89,9 @@ class HY4BatchScheduler(AsyncScheduler):
             ready = full
         return set(ready[:width])
 
+    def _prefill_budget(self, ready_count: int) -> int:
+        return self.MAX_PREFILL_STEPS
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if self.pause_state == PauseState.PAUSED_ALL:
             return super().schedule(throttle_prefills=throttle_prefills)
@@ -110,7 +113,7 @@ class HY4BatchScheduler(AsyncScheduler):
             and req.next_decode_eligible_step <= self.current_step + 1
         ]
         prefill = (partial is not None or can_admit) and (
-            not ready or (not throttle_prefills and self._consecutive_prefills < self.MAX_PREFILL_STEPS)
+            not ready or (not throttle_prefills and self._consecutive_prefills < self._prefill_budget(len(ready)))
         )
 
         # Temporarily use the existing per-request cadence gate. Keep every
@@ -154,3 +157,14 @@ class HY4BatchScheduler(AsyncScheduler):
         else:
             self._consecutive_prefills = 0
         return result
+
+
+class HY4InterleavedScheduler(HY4BatchScheduler):
+    """Overlap paired decoding with prompt processing without mixing their rows."""
+
+    def _prefill_budget(self, ready_count: int) -> int:
+        # Do not run a padded single decode just because a second prompt
+        # has not been admitted yet. Preserve the original starvation bound.
+        if self._decode_width == 2 and ready_count >= 2:
+            return 1
+        return super()._prefill_budget(ready_count)
