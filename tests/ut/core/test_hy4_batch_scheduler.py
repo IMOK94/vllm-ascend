@@ -9,7 +9,7 @@ from vllm_ascend.core.hy4_batch_scheduler import HY4BatchScheduler
 
 
 class TestHY4BatchScheduler(unittest.TestCase):
-    def scheduler(self, *lengths, threshold=0):
+    def scheduler(self, *lengths, threshold=0, grid=None, budget=None):
         cfg = fixtures.create_vllm_config(max_num_batched_tokens=1024, block_size=128)
         cfg.kv_transfer_config = None
         cfg.device_config.device_type = "npu"
@@ -19,6 +19,8 @@ class TestHY4BatchScheduler(unittest.TestCase):
         cfg.parallel_config.enable_expert_parallel = True
         cfg.scheduler_config.async_scheduling = True
         cfg.scheduler_config.long_prefill_token_threshold = threshold
+        cfg.scheduler_config.max_num_scheduled_tokens = budget
+        cfg.compilation_config.decode_cudagraph_capture_request_sizes = grid
         with patch.object(fixtures, "Scheduler", HY4BatchScheduler):
             scheduler = fixtures.create_scheduler(cfg)
         for i, n in enumerate(lengths, start=1):
@@ -30,6 +32,43 @@ class TestHY4BatchScheduler(unittest.TestCase):
         scheduler = self.scheduler(704, 1025, 512)
         for i, n in ((1, 704), (2, 1024), (2, 1), (3, 512)):
             self.assertEqual(scheduler.schedule().num_scheduled_tokens, {f"id-{i}": n})
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-1": 1, "id-2": 1, "id-3": 1})
+
+    def test_rotate_decodes_on_a_single_capture_size(self):
+        scheduler = self.scheduler(512, 576, 704, 640, grid=[2])
+        for i in range(4):
+            self.assertEqual(list(scheduler.schedule().num_scheduled_tokens), [f"id-{i + 1}"])
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-1": 1, "id-2": 1})
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-3": 1, "id-4": 1})
+
+    def test_do_not_fill_a_partial_decode_with_ineligible_requests(self):
+        scheduler = self.scheduler(512, 576, 704, grid=[2])
+        for _ in range(3):
+            scheduler.schedule()
+        first, second, _ = scheduler.running
+        first.next_decode_eligible_step = second.next_decode_eligible_step = scheduler.current_step + 3
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-3": 1})
+        self.assertEqual(first.next_decode_eligible_step, scheduler.current_step + 2)
+
+    def test_unserved_decode_precedes_a_new_admission(self):
+        scheduler = self.scheduler(512, 576, 704, grid=[1])
+        scheduler.MAX_PREFILL_STEPS = 2
+        scheduler.schedule()
+        scheduler.schedule()
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-1": 1})
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-3": 704})
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-2": 1})
+
+    def test_rejects_incompatible_token_budgets(self):
+        with self.assertRaisesRegex(ValueError, "equal prefill and scheduler"):
+            self.scheduler(budget=512)
+        with self.assertRaisesRegex(ValueError, "fixed decode width"):
+            self.scheduler(grid=[1025])
+
+    def test_multisize_grid_keeps_default_decode_behavior(self):
+        scheduler = self.scheduler(512, 576, 704, grid=[1, 2])
+        for _ in range(3):
+            scheduler.schedule()
         self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-1": 1, "id-2": 1, "id-3": 1})
 
     def test_rejects_batch_dependent_prefill_threshold(self):

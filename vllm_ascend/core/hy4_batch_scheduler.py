@@ -40,13 +40,31 @@ class HY4BatchScheduler(AsyncScheduler):
             )
         if config.scheduler_config.long_prefill_token_threshold:
             raise ValueError("HY4BatchScheduler requires long_prefill_token_threshold=0 to preserve chunk sizes")
+        if self.max_num_scheduled_tokens < config.scheduler_config.max_num_batched_tokens:
+            raise ValueError("HY4BatchScheduler requires equal prefill and scheduler token budgets")
         transfer = config.kv_transfer_config
         if transfer is not None and (
             transfer.kv_connector != "AscendStoreConnector"
             or (transfer.kv_connector_extra_config or {}).get("load_async", False)
         ):
             raise ValueError("HY4BatchScheduler supports local KV or synchronous AscendStoreConnector only")
+        grid = config.compilation_config.decode_cudagraph_capture_request_sizes
+        self._decode_width = grid[0] if grid and len(grid) == 1 else None
+        self._last_served: dict[str, int] = {}
+        if self._decode_width:
+            spec = config.speculative_config
+            draft_slots = spec.max_num_new_slots_for_drafting if spec else 0
+            q = 1 + self.num_spec_tokens
+            graph_limit = config.compilation_config.max_decode_cudagraph_capture_tokens
+            if (
+                self._decode_width * q > self.max_num_scheduled_tokens
+                or self._decode_width * (q + draft_slots) > config.scheduler_config.max_num_batched_tokens
+                or (graph_limit is not None and self._decode_width * q > graph_limit)
+            ):
+                raise ValueError("HY4 fixed decode width exceeds the token budget")
         self._consecutive_prefills = 0
+        if self._decode_width:
+            logger.info("HY4 fixed decode graph: at most %d requests per step", self._decode_width)
         logger.info(
             "HY4 prefill isolation enabled: one prompt per prefill step, batched decoding after at most %d steps. "
             "This may increase time to first token and inter-token latency.",
@@ -66,9 +84,15 @@ class HY4BatchScheduler(AsyncScheduler):
             and active < previous_limit
             and (self.pause_state == PauseState.UNPAUSED or bool(self.kv_holding_waiting))
         )
-        decode_ready = any(not req.is_prefill_chunk and not self._needs_no_more_steps(req) for req in self.running)
+        ready = [
+            req.request_id
+            for req in self.running
+            if not req.is_prefill_chunk
+            and not self._needs_no_more_steps(req)
+            and req.next_decode_eligible_step <= self.current_step + 1
+        ]
         prefill = (partial is not None or can_admit) and (
-            not decode_ready or (not throttle_prefills and self._consecutive_prefills < self.MAX_PREFILL_STEPS)
+            not ready or (not throttle_prefills and self._consecutive_prefills < self.MAX_PREFILL_STEPS)
         )
 
         # Temporarily use the existing per-request cadence gate. Keep every
@@ -76,12 +100,20 @@ class HY4BatchScheduler(AsyncScheduler):
         # eligibility are visible to the parent scheduler. The cadence gate
         # also prevents a blocked admission from latching the idle-step cache
         # while deferred decodes still have work.
+        selected = None
+        if not prefill and self._decode_width and len(ready) > self._decode_width:
+            # Serve the oldest requests first, even as the set of ready
+            # decodes changes. Only successful schedules advance the clock.
+            ready.sort(key=lambda key: self._last_served.get(key, self.current_step))
+            selected = set(ready[: self._decode_width])
         postponed = []
         after_step = self.current_step + 2
         try:
             self.max_num_active_reqs = active + 1 if prefill and partial is None else 0
             for req in self.running:
                 skip = req is not partial if prefill else req.is_prefill_chunk
+                if selected is not None and req.request_id not in selected:
+                    skip = True
                 if skip and req.next_decode_eligible_step < after_step:
                     postponed.append((req, req.next_decode_eligible_step))
                     req.next_decode_eligible_step = after_step
@@ -91,6 +123,14 @@ class HY4BatchScheduler(AsyncScheduler):
             for req, eligible_step in postponed:
                 req.next_decode_eligible_step = eligible_step
 
+        if self._decode_width:
+            served = result.num_scheduled_tokens
+            self._last_served = {
+                req.request_id: self.current_step
+                if req.request_id in served
+                else self._last_served.get(req.request_id, self.current_step)
+                for req in self.running
+            }
         if prefill:
             # On KV pressure or a blocked waiting queue, allow decodes to
             # drain immediately before retrying admission.
