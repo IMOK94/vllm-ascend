@@ -51,6 +51,60 @@ def _query_shape(query_len):
 
 
 @pytest.mark.parametrize(
+    ("method", "enable_apc", "widths", "tail_capacity"),
+    [
+        ("dfly", True, {6: 16}, 1),
+        ("dfly", True, {6: 16, 1: 2}, 2),
+        ("dfly", False, {6: 16}, 0),
+        ("mtp", True, {6: 16}, 0),
+    ],
+)
+def test_hy4_dfly_unpadded_tail_graph(method, enable_apc, widths, tail_capacity):
+    """Only singleton HY4 APC tails need a new graph. Mixed prefills must stay eager."""
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="hy_v4_flash", num_experts_per_tok=8),
+            quantization="fp8",
+            max_model_len=131072,
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=8, data_parallel_size=1, enable_expert_parallel=True),
+        speculative_config=SimpleNamespace(method=method),
+        scheduler_config=SimpleNamespace(max_num_seqs=16),
+        cache_config=SimpleNamespace(enable_prefix_caching=enable_apc),
+        kv_transfer_config=None,
+        compilation_config=SimpleNamespace(
+            prefill_cudagraph_capture_token_sizes=[],
+            decode_cudagraph_capture_request_sizes=[1, 2, 16],
+            max_decode_cudagraph_capture_tokens=512,
+            max_cudagraph_capture_size=96,
+        ),
+    )
+    original = widths.copy()
+    with (
+        patch("vllm_ascend.models.hy_v4_flash.config.is_950", return_value=True),
+        patch.object(cudagraph_utils, "get_pp_group"),
+        patch.object(cudagraph_utils, "current_platform"),
+        patch.object(cudagraph_utils, "is_breakable_cudagraph_enabled", return_value=False),
+    ):
+        manager = aclgraph_utils.ModelAclGraphManager(
+            config,
+            torch.device("cpu"),
+            CUDAGraphMode.FULL_DECODE_ONLY,
+            widths,
+            SimpleNamespace(update_stream=None),
+        )
+    manager._graphs_captured = True
+    assert widths == original
+    assert manager.dispatch(1, 1, None, 0).cg_mode == CUDAGraphMode.NONE
+    for n in (1, 2, 16):
+        tail = manager.dispatch(n, n, 1, 0)
+        assert tail.cg_mode == (CUDAGraphMode.FULL if n <= tail_capacity else CUDAGraphMode.NONE)
+        assert tail.num_tokens == n
+        verify = manager.dispatch(n, n * 6, 6, 0)
+        assert (verify.cg_mode, verify.num_tokens) == (CUDAGraphMode.FULL, n * 6)
+
+
+@pytest.mark.parametrize(
     ("static_kernel", "npugraph_ex", "expect_prepare"),
     [(True, False, True), (False, False, False), (True, True, False)],
 )

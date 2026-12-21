@@ -98,6 +98,20 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
         varlen_decode: bool = False,
         ubatch_runner: UBatchRunner | None = None,
     ):
+        # HY4's final prompt token runs as decode, without DFly's placeholder
+        # drafts. Capture a single-request target graph for that exact shape.
+        # Leave the wider verification grid and the draft model unchanged.
+        if (
+            cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and not varlen_decode
+            and 1 not in decode_query_lens
+            and getattr(vllm_config.speculative_config, "method", None) == "dfly"
+        ):
+            from vllm_ascend.models.hy_v4_flash.config import uses_consistent_prefix_prefill
+
+            if uses_consistent_prefix_prefill(vllm_config):
+                decode_query_lens = {**decode_query_lens, 1: 1}
+
         # vLLM main (#51700) passes the microbatch runner into the graph
         # manager.
         super().__init__(
