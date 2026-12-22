@@ -120,6 +120,26 @@ def test_short_window_graph_limit_keeps_cached_widths_and_full_windows(monkeypat
     assert set(bands.graphs) == expected | {0, 128, 256, 384}
 
 
+def test_full_recall_replays_early_tiles_only_with_matching_reader(monkeypatch):
+    bands = _Bands(torch.device("cpu"), False)
+    out = torch.full((512, 4, 256), -1, dtype=bands.out.dtype)
+    keys = []
+
+    def capture(first):
+        keys.append(first)
+        return SimpleNamespace(replay=lambda: bands.out.fill_(first))
+
+    monkeypatch.setattr(bands, "_capture", capture)
+    args = torch.zeros(512, 1, 1), torch.zeros(512, 1), bands.wv, bands.sink, 0, out
+    assert bands.write(*args) == (256, 512)
+    assert keys == [256, 384]
+    assert (out[:256] == -1).all()
+    keys.clear()
+    assert bands.write(*args, fused_history=True) == (0, 512)
+    assert keys == [0, 128, 256, 384]
+    assert all((out[i : i + 128] == i).all() for i in keys)
+
+
 def test_cpu_uses_eager_path():
     out = torch.full((16, 1), -1)
     assert replay_tiles(torch.ones(16), None, None, None, 0, out, True, 0.0625) == (0, 0)

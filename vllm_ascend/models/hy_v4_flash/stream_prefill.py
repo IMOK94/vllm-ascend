@@ -82,10 +82,10 @@ class _Bands:
         self.graphs[first if width == _WINDOW else (first, width)] = (graph, tiles)
         return graph
 
-    def write(self, q, kv, wv, sink, first, out):
+    def write(self, q, kv, wv, sink, first, out, *, fused_history=False):
         # Only complete tiles are used. Padded rows never participate in a
         # visible row's reduction. Partial 16-row tiles stay in eager mode.
-        start = 0 if self.window else max(0, 256 - first)
+        start = 0 if self.window or fused_history else max(0, 256 - first)
         end = q.size(0) // _TILE * _TILE
         if end <= start:
             return 0, 0
@@ -123,7 +123,7 @@ class _Bands:
         return start, end
 
 
-def replay_tiles(q, kv, wv, sink, first, out, window, scale):
+def replay_tiles(q, kv, wv, sink, first, out, window, scale, *, fused_history=False):
     """Return the interval written by replay, or the empty interval on fallback."""
     heads = 8 if window else 4
     if (
@@ -159,4 +159,4 @@ def replay_tiles(q, kv, wv, sink, first, out, window, scale):
         return 0, 0
     if window not in _state.bands:
         _state.bands[window] = _Bands(q.device, window)
-    return _state.bands[window].write(q, kv, wv, sink, first, out)
+    return _state.bands[window].write(q, kv, wv, sink, first, out, fused_history=fused_history)

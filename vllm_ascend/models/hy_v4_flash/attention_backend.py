@@ -676,6 +676,7 @@ def _attend_eager(
         # even the penultimate full tile exceeds the small fused reader.
         # Keep that reader for short initial tiles and the partial tail.
         full_recall_kv = None
+        fused_history = False
         if (
             is_prefill
             and layer.indexer is not None
@@ -689,9 +690,36 @@ def _attend_eager(
             and (seq_len - num_queries % QUERY_CHUNK - QUERY_CHUNK) * QUERY_CHUNK > MAX_FUSED_C8_READ_ROWS
         ):
             history = logical_positions(0, seq_len, hidden.device)
-            full_recall_kv = dequantize_c8_rows(
-                layer._gather(cache, block_table, block_size, history, slice(layer.kv_storage_width))
+            # Use the small-tile C8 reader once per logical row. The graph
+            # can then use the same FP32 rows even in the first 256 queries.
+            fused_history = (
+                getattr(layer, "stream_prefill", False)
+                and layer.use_fp8_cache
+                and HAS_TRITON
+                and cache.device.type == "npu"
+                and get_ascend_device_type() is AscendDeviceType.A5
+                and seq_len <= BATCH_VERIFY_SPARSE_SHAPE[1]
+                and len(meta.seq_lens) == 1
+                and snapshot is None
+                and parts is None
+                and cache.ndim == 2
+                and cache.is_contiguous()
+                and cache.shape[-1] >= C8_ROW_BYTES
+                and cache.shape[-1] % 4 == 0
+                and cache.storage_offset() % 4 == 0
+                and block_size > 0
+                and block_table.ndim == 1
+                and block_table.is_contiguous()
+                and block_table.device == cache.device
+                and block_table.dtype in (torch.int32, torch.int64)
+                and seq_len <= block_table.numel() * block_size
             )
+            if fused_history:
+                full_recall_kv = triton_ops.gather_c8_rows(cache, block_table, block_size, history)
+            else:
+                full_recall_kv = dequantize_c8_rows(
+                    layer._gather(cache, block_table, block_size, history, slice(layer.kv_storage_width))
+                )
         history_start = max(0, seq_len - num_queries + 1 - layer.window) if layer.indexer is None else 0
         # At most 80 MiB of int64 indices per stream up to 2048 rows.
         # Longer single requests can still reuse the fixed-width SWA tiles
@@ -848,6 +876,7 @@ def _attend_eager(
                 out[start:stop],
                 reuse_window,
                 layer.scale,
+                fused_history=fused_history,
             )
             if graph_end:
                 logger.info_once("HY4 prefill tile replay enabled for %d heads", query.shape[1])

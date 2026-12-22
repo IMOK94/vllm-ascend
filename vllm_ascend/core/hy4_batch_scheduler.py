@@ -190,6 +190,7 @@ class HY4StreamScheduler(HY4InterleavedScheduler):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._long_prefill_step: int | None = None
         self._pair_ratio: tuple[int, int] | None = None
         self._extra_pairs = 0
         self._remainders = {self.SHORT_DECODE_RATIO: 0, self.LONG_DECODE_RATIO: 0}
@@ -197,11 +198,26 @@ class HY4StreamScheduler(HY4InterleavedScheduler):
             raise ValueError("Decode ratios require at least one decode step per prefill")
 
     def _extra_decode_group(self, ready: list[str]) -> set[str] | None:
-        if self._decode_width == 2 and self._extra_pairs > 0 and len(ready) >= 2:
-            # Keep the same rotation and the model-length clipping guard.
-            group = self._decode_group(ready)
-            if group and len(group) == 2:
-                return group
+        if self._decode_width != 2 or len(ready) < 2:
+            return None
+        marker = self._long_prefill_step
+        if not self._extra_pairs and marker is None:
+            return None
+        if marker is None:
+            # When a small queue refills active slots, admit its next prompt
+            # after the ordinary pair. Unused bonus steps expire on admission.
+            _, waiting = self.get_request_counts()
+            if 0 < waiting <= 2 and len(ready) >= 8 and not any(r.is_prefill_chunk for r in self.running):
+                return None
+        group = self._decode_group(ready)
+        if not group or len(group) != 2:
+            return None
+        if self._extra_pairs:
+            return group
+        # Give an old stream one chance to avoid a second intervening
+        # prefill. Never schedule a clipped or padded single for this.
+        if marker is not None and any(self._last_served.get(key, marker) < marker for key in group):
+            return group
         return None
 
     def _record_step(self, prefill: bool, result: SchedulerOutput) -> None:
@@ -215,7 +231,9 @@ class HY4StreamScheduler(HY4InterleavedScheduler):
             self._extra_pairs = 0
             rows = sum(scheduled.values())
             self._pair_ratio = None
+            self._long_prefill_step = None
             if rows >= self.LONG_PREFILL_TOKENS:
+                self._long_prefill_step = self.current_step
                 self._pair_ratio = self.LONG_DECODE_RATIO
             elif rows:
                 req = self.requests.get(next(iter(scheduled)))
@@ -225,6 +243,7 @@ class HY4StreamScheduler(HY4InterleavedScheduler):
                 if req is not None and req.num_prompt_tokens >= self.LONG_PREFILL_TOKENS:
                     self._pair_ratio = self.SHORT_DECODE_RATIO
         elif len(scheduled) != 2:
+            self._long_prefill_step = None
             self._pair_ratio = None
             self._extra_pairs = 0
         elif self._pair_ratio is not None:
@@ -235,3 +254,5 @@ class HY4StreamScheduler(HY4InterleavedScheduler):
             self._extra_pairs, self._remainders[ratio] = divmod(self._remainders[ratio] + decodes - prefills, prefills)
         elif self._extra_pairs:
             self._extra_pairs -= 1
+        else:
+            self._long_prefill_step = None
