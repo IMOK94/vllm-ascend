@@ -25,8 +25,8 @@ def test_band_indices_and_output_ownership(monkeypatch, window, first, rows):
     ids = torch.arange(base, first + rows, dtype=torch.float32)[:, None]
     activations = []
 
-    def capture(key, width=512):
-        tiles = _geometry(cpu, key, window, width)
+    def capture(key, width=512, rows=128):
+        tiles = _geometry(cpu, key, window, width, rows)
 
         def replay():
             lo = activations[-1] if activations else start
@@ -49,7 +49,10 @@ def test_band_indices_and_output_ownership(monkeypatch, window, first, rows):
             activations.append(hi)
 
         graph = SimpleNamespace(replay=replay)
-        bands.graphs[key] = (graph, tiles)
+        if rows < 128:
+            bands.tail_graphs[key, rows] = (graph, tiles)
+        else:
+            bands.graphs[key] = (graph, tiles)
         return graph
 
     monkeypatch.setattr(bands, "_capture", capture)
@@ -144,3 +147,51 @@ def test_cpu_uses_eager_path():
     out = torch.full((16, 1), -1)
     assert replay_tiles(torch.ones(16), None, None, None, 0, out, True, 0.0625) == (0, 0)
     assert torch.all(out == -1)
+
+
+@pytest.mark.parametrize("window", [False, True])
+def test_tail_graphs_keep_real_tiles_and_bound_cache(monkeypatch, window):
+    from vllm_ascend.models.hy_v4_flash import stream_prefill
+
+    monkeypatch.setattr(stream_prefill, "_MAX_TAIL_GRAPHS", 2)
+    bands = _Bands(torch.device("cpu"), window)
+    seen = []
+
+    class Graph:
+        def pool(self):
+            return 1
+
+        def replay(self):
+            bands.out.copy_(bands.q[:, :1, :1])
+
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(NPUGraph=Graph, graph=lambda *a, **kw: nullcontext()), raising=False
+    )
+    monkeypatch.setattr(bands, "_run", lambda first, tiles: seen.append((first, len(tiles))))
+
+    def write(first, n, marker):
+        end = n // 16 * 16
+        out = torch.full((n, *bands.out.shape[1:]), -1, dtype=bands.out.dtype)
+        kv_rows = (min(511, first) if window else first) + n
+        interval = bands.write(torch.full((n, 1, 1), marker), torch.zeros(kv_rows, 1), bands.wv, bands.sink, first, out)
+        assert interval == (0, end)
+        assert torch.all(out[:end] == marker)
+        assert torch.all(out[end:] == -1)
+
+    write(1920, 127, 1)
+    write(512, 64, 2)
+    first_band = 512 if window else 1920
+    assert set(bands.tail_graphs) == {(first_band, 112), (512, 64)}
+    for (band, rows), (_, tiles) in bands.tail_graphs.items():
+        original = _geometry(torch.device("cpu"), band, window)
+        assert len(tiles) == rows // 16
+        for (sel, idx), (ref, ref_idx) in zip(tiles, original[: len(tiles)], strict=True):
+            assert torch.equal(sel, ref) and torch.equal(idx, ref_idx)
+    write(512, 31, 3)
+    assert len(bands.tail_graphs) == 2
+    assert len(bands.graphs[512][1]) == 8
+    assert not bands.q[16:].count_nonzero()
+    assert not bands.kv[(511 if window else 512) + 16 :].count_nonzero()
+    write(512, 128, 4)
+    write(1920, 127, 5)
+    assert seen[::2] == [(first_band, 7), (512, 4), (512, 8)]

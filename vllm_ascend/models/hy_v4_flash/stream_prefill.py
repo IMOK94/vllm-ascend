@@ -15,14 +15,16 @@ _TILE = 16
 _WINDOW = 512
 _HISTORY = 2048
 _MAX_SHORT_WIDTHS = 8
+_MAX_TAIL_GRAPHS = 8
 _state = local()
 
 
-def _geometry(device, first, window, width=_WINDOW):
+def _geometry(device, first, window, width=_WINDOW, rows=_SPAN):
     """The first SWA row uses at most 511 preceding rows of the staging tensor."""
-    q = torch.arange(first, first + _SPAN, device=device)
+    if window and width < _WINDOW:
+        rows = min(rows, (width - first) // _TILE * _TILE)
+    q = torch.arange(first, first + rows, device=device)
     tiles = []
-    rows = min(_SPAN, (width - first) // _TILE * _TILE) if window and width < _WINDOW else _SPAN
     for i in range(0, rows, _TILE):
         logical = q[i : i + _TILE]
         if window:
@@ -53,6 +55,7 @@ class _Bands:
         self.wv = torch.zeros((heads, 512, 256), dtype=torch.bfloat16, device=device)
         self.out = torch.empty((_SPAN, heads, 256), dtype=torch.bfloat16, device=device)
         self.graphs = {}
+        self.tail_graphs = {}
         self.short_widths: set[int] = set()
         self.pool = None
 
@@ -71,15 +74,18 @@ class _Bands:
             context = torch.bmm(probs, kv[..., :512]).to(torch.bfloat16)
             self.out[i : i + _TILE].copy_(head_bmm(context, self.wv))
 
-    def _capture(self, first, width=_WINDOW):
-        tiles = _geometry(self.q.device, first, self.window, width)
+    def _capture(self, first, width=_WINDOW, rows=_SPAN):
+        tiles = _geometry(self.q.device, first, self.window, width, rows)
         self._run(first, tiles)
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, pool=self.pool):
             self._run(first, tiles)
         if self.pool is None:
             self.pool = graph.pool()
-        self.graphs[first if width == _WINDOW else (first, width)] = (graph, tiles)
+        if rows < _SPAN:
+            self.tail_graphs[first, rows] = (graph, tiles)
+        else:
+            self.graphs[first if width == _WINDOW else (first, width)] = (graph, tiles)
         return graph
 
     def write(self, q, kv, wv, sink, first, out, *, fused_history=False):
@@ -109,15 +115,23 @@ class _Bands:
                 size = min(_WINDOW - 1, pos) + (hi - lo)
                 k0 = max(0, pos + 1 - _WINDOW) - max(0, first + 1 - _WINDOW)
                 self.kv[:size].copy_(kv[k0 : k0 + size])
-            if hi - lo < _SPAN:
-                self.q[hi - lo :].zero_()
-                pad = size if self.window else first + hi
-                self.kv[pad : pad + _SPAN - (hi - lo)].zero_()
-            if width == _WINDOW:
-                graph = self.graphs[band][0] if band in self.graphs else self._capture(band)
-            else:
+            rows = hi - lo
+            if width < _WINDOW:
+                # Short SWA geometry already stops at the last complete tile.
                 key = (band, width)
                 graph = self.graphs[key][0] if key in self.graphs else self._capture(band, width)
+            elif rows < _SPAN and ((band, rows) in self.tail_graphs or len(self.tail_graphs) < _MAX_TAIL_GRAPHS):
+                # Drop only entire unused 16-row calls. No visible reduction
+                # changes shape, and the eager path still owns partial tiles.
+                cached = self.tail_graphs.get((band, rows))
+                graph = cached[0] if cached is not None else self._capture(band, rows=rows)
+            else:
+                if rows < _SPAN:
+                    # Keep the original padded graph once the tail cache fills.
+                    self.q[rows:].zero_()
+                    pad = size if self.window else first + hi
+                    self.kv[pad : pad + _SPAN - rows].zero_()
+                graph = self.graphs[band][0] if band in self.graphs else self._capture(band)
             graph.replay()
             out[lo:hi].copy_(self.out[: hi - lo].view_as(out[lo:hi]))
         return start, end

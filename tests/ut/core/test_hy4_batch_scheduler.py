@@ -135,32 +135,28 @@ class TestHY4BatchScheduler(unittest.TestCase):
             scheduler._record_step(False, step)
         self.assertIsNone(scheduler._extra_decode_group(ids.copy()))
 
-    def test_stream_admit_small_refill_queue_before_optional_pair(self):
+    def test_stream_preserves_short_suffix_pair_during_refills(self):
         scheduler = self.scheduler(*([512] * 20), grid=[2], cls=HY4StreamScheduler)
         ready = list(scheduler.requests)[:16]
         step = scheduler.schedule()
         step.num_scheduled_tokens = dict.fromkeys(ready[:2], 3)
-        scheduler._long_prefill_step = None
-        scheduler._pair_ratio = None
-        scheduler._extra_pairs = 1
-        with patch.object(scheduler, "get_request_counts", return_value=(16, 1)):
-            self.assertEqual(scheduler._extra_decode_group(ready.copy()), set(ready[:2]))
         with patch.object(scheduler, "get_request_counts", return_value=(16, 0)):
             for _ in range(3):
                 scheduler._record_step(False, step)
-        scheduler._extra_pairs = 1
-        for waiting in [1, 2, 3]:
+        # These are six successive arrivals with a long prompt but a short
+        # uncached suffix. Three of every four earn a second pair.
+        for waiting, extra in [(1, 0), (1, 1), (2, 1), (3, 1), (2, 0), (1, 1)]:
             with patch.object(scheduler, "get_request_counts", return_value=(16, waiting)):
-                group = scheduler._extra_decode_group(ready.copy())
-                self.assertEqual(group, None if waiting <= 2 else set(ready[:2]))
-                self.assertEqual(scheduler._extra_decode_group(ready[:15]), set(ready[:2]))
-                self.assertEqual(scheduler._extra_pairs, 1)
-        with patch.object(scheduler, "get_request_counts", return_value=(16, 3)):
-            scheduler._record_step(False, step)
-            self.assertTrue(scheduler._refilling)
-        with patch.object(scheduler, "get_request_counts", return_value=(16, 9)):
-            scheduler._record_step(False, step)
-            self.assertFalse(scheduler._refilling)
+                step.num_scheduled_tokens = {ready[-1]: 127}
+                scheduler._record_step(True, step)
+                step.num_scheduled_tokens = dict.fromkeys(ready[:2], 3)
+                scheduler._record_step(False, step)
+                self.assertEqual(scheduler._extra_pairs, extra)
+                expected = set(ready[:2]) if extra else None
+                self.assertEqual(scheduler._extra_decode_group(ready.copy()), expected)
+                if extra:
+                    scheduler._record_step(False, step)
+                    self.assertIsNone(scheduler._extra_decode_group(ready.copy()))
 
     def test_stream_drops_extra_decode_when_only_one_request_is_eligible(self):
         scheduler = self.scheduler(512, 512, 128, 192, grid=[2], cls=HY4StreamScheduler)

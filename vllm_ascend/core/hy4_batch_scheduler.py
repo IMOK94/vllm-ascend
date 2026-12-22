@@ -188,17 +188,11 @@ class HY4StreamScheduler(HY4InterleavedScheduler):
     LONG_DECODE_RATIO = (3, 1)
     SHORT_DECODE_RATIO = (7, 4)
     MAX_CATCHUP_PAIRS = 2
-    REFILL_MIN_READY = 16
-    REFILL_MAX_WAITING = 2
-    REFILL_EXIT_WAITING = 8
-    DRAIN_PAIRS = 3
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._long_prefill_step: int | None = None
         self._catchup_left = 0
-        self._drained_pairs = 0
-        self._refilling = False
         self._pair_ratio: tuple[int, int] | None = None
         self._extra_pairs = 0
         self._remainders = {self.SHORT_DECODE_RATIO: 0, self.LONG_DECODE_RATIO: 0}
@@ -211,12 +205,9 @@ class HY4StreamScheduler(HY4InterleavedScheduler):
         marker = self._long_prefill_step
         if not self._extra_pairs and marker is None:
             return None
-        if marker is None and self._refilling and len(ready) >= self.REFILL_MIN_READY:
-            # Do not mistake the tail of the first burst for new arrivals.
-            # A genuine refill can skip a bonus, never the ordinary pair.
-            _, waiting = self.get_request_counts()
-            if 0 < waiting <= self.REFILL_MAX_WAITING and not any(r.is_prefill_chunk for r in self.running):
-                return None
+        # Preserve the short-suffix rotation even if only one new prompt
+        # is waiting. Admitting it now would erase the outstanding pair.
+        #
         # At high sustained occupancy, one rotation would require many
         # extra pairs. Keep the normal budget if even two more pairs could
         # not cover a rotation. This limit does not reduce ordinary steps.
@@ -246,18 +237,6 @@ class HY4StreamScheduler(HY4InterleavedScheduler):
         if self._decode_width != 2:
             return
         scheduled = result.num_scheduled_tokens
-        active, waiting = self.get_request_counts()
-        # A small cluster of new arrivals pauses the shortcut. Only
-        # a fresh burst or a thin active set resets the drain history.
-        if active < self.REFILL_MIN_READY or waiting > self.REFILL_EXIT_WAITING:
-            self._refilling = False
-            self._drained_pairs = 0
-        elif not prefill and len(scheduled) == 2 and not waiting:
-            self._drained_pairs = min(self._drained_pairs + 1, self.DRAIN_PAIRS)
-            if self._drained_pairs == self.DRAIN_PAIRS:
-                self._refilling = True
-        else:
-            self._drained_pairs = 0
         if prefill:
             # Count the scheduled suffix, including a chunk tail after a hit.
             # A new prompt replaces any unspent steps from the last prompt.
