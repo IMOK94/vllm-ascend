@@ -825,8 +825,34 @@ def _attend_eager(
             if processed_until < loop_stop:
                 sparse_prefill.prepare_pages()
 
+        graph_start = graph_end = 0
+        if (
+            tiles is not None
+            and prefill_query is not None
+            and snapshot is None
+            and parts is None
+            and len(meta.seq_lens) == 1
+            and not batch_early_window
+            and loop_stop == stop
+            and chunk == 16
+            and getattr(layer, "stream_prefill", False)
+        ):
+            from .stream_prefill import replay_tiles
+
+            graph_start, graph_end = replay_tiles(
+                prefill_query,
+                shared_kv if reuse_window else full_recall_kv,
+                wv,
+                layer.learnable_sink_param,
+                first_position,
+                out[start:stop],
+                reuse_window,
+                layer.scale,
+            )
+            if graph_end:
+                logger.info_once("HY4 prefill tile replay enabled for %d heads", query.shape[1])
         for lo in range(processed_until, loop_stop, chunk):
-            if lo < processed_until:
+            if lo < processed_until or graph_start <= lo - start < graph_end:
                 continue
             hi = min(lo + chunk, loop_stop)
             visible_len = seq_len - (stop - hi)

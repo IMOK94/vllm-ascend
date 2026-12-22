@@ -802,6 +802,14 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
         )
         self.fuse_c8_write = use_a5_c8
         self.fuse_c8_qk = use_a5_c8 and not reuse_target and (self.latent_dim, self.rope_dim) == (512, 64)
+        self.stream_prefill = (
+            self.fuse_c8_qk
+            and parallel.tensor_parallel_size == 8
+            and not self.use_cann_prefill
+            and not self.use_pd_decode
+            and getattr(getattr(vllm_config, "scheduler_config", None), "scheduler_cls", None)
+            == "vllm_ascend.core.hy4_batch_scheduler.HY4StreamScheduler"
+        )
         self.fuse_c8_prefill_window = self.use_cann_prefill and self.fuse_c8_qk
         index_ratio = config.compressed_indexer_compress_ratio
         index_budget = config.compressed_indexer_group_topk - 1
@@ -1655,7 +1663,10 @@ class AscendHYV4FlashAttention(HY4MLACacheMixin, nn.Module, AttentionLayerBase):
             self._prefill_input_projection, self._prefill_shared_input_schemes = (
                 self._prepare_prefill_input_projection()
             )
-        if not (self.use_pd_decode or self.use_cann_prefill) or self.kv_b_proj.weight.device.type != "npu":
+        if (
+            not (self.use_pd_decode or self.use_cann_prefill or getattr(self, "stream_prefill", False))
+            or self.kv_b_proj.weight.device.type != "npu"
+        ):
             return
         wk, wv = self._kv_b_weights()
         if self.use_expanded_window_prefill and wk.dtype == wv.dtype == torch.bfloat16:

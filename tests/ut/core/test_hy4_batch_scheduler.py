@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from tests.ut.distributed.kv_transfer import kv_connector_utils as fixtures
-from vllm_ascend.core.hy4_batch_scheduler import HY4BatchScheduler, HY4InterleavedScheduler
+from vllm_ascend.core.hy4_batch_scheduler import HY4BatchScheduler, HY4InterleavedScheduler, HY4StreamScheduler
 
 
 class TestHY4BatchScheduler(unittest.TestCase):
@@ -60,9 +60,53 @@ class TestHY4BatchScheduler(unittest.TestCase):
         self.assertIn("id-3", scheduler.schedule().num_scheduled_tokens)
 
     def test_interleaved_fallback_preserves_other_capture_sizes(self):
-        scheduler = self.scheduler(512, 576, 704, 640, grid=[1], cls=HY4InterleavedScheduler)
-        for index in range(4):
-            self.assertEqual(list(scheduler.schedule().num_scheduled_tokens), [f"id-{index + 1}"])
+        for cls in (HY4InterleavedScheduler, HY4StreamScheduler):
+            with self.subTest(cls=cls):
+                scheduler = self.scheduler(512, 576, 704, 640, grid=[1], cls=cls)
+                for index in range(4):
+                    self.assertEqual(list(scheduler.schedule().num_scheduled_tokens), [f"id-{index + 1}"])
+
+    def test_stream_interleaves_actual_pairs_by_prefill_length(self):
+        class QuarterScheduler(HY4StreamScheduler):
+            LONG_DECODE_RATIO = (3, 2)
+            SHORT_DECODE_RATIO = (5, 4)
+
+        # The first prompt has no partner. Long and short chunks alternate
+        # independently, even across the boundary at 512 scheduled rows.
+        lengths = (512, 511, 512, 128, 192, 576, 128, 256)
+        for cls, steps in (
+            (HY4StreamScheduler, (0, 1, 2, 2, 1, 2, 2, 1)),
+            (QuarterScheduler, (0, 1, 1, 1, 1, 2, 2, 1)),
+        ):
+            with self.subTest(cls=cls):
+                scheduler = self.scheduler(*lengths, grid=[2], cls=cls)
+                scheduler.num_spec_tokens = 2
+                for index, (rows, pairs) in enumerate(zip(lengths, steps), start=1):
+                    self.assertEqual(scheduler.schedule().num_scheduled_tokens, {f"id-{index}": rows})
+                    for _ in range(pairs):
+                        served = scheduler.schedule().num_scheduled_tokens
+                        self.assertEqual(list(served.values()), [3, 3])
+
+    def test_stream_drops_extra_decode_when_only_one_request_is_eligible(self):
+        scheduler = self.scheduler(512, 512, 128, 192, grid=[2], cls=HY4StreamScheduler)
+        scheduler.schedule()
+        scheduler.schedule()
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-1": 1, "id-2": 1})
+        scheduler.running[0].next_decode_eligible_step = scheduler.current_step + 2
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-3": 128})
+        self.assertEqual(list(scheduler.schedule().num_scheduled_tokens.values()), [1, 1])
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-4": 192})
+
+    def test_stream_blocked_admission_runs_one_pair_before_retry(self):
+        scheduler = self.scheduler(512, 512, 704, grid=[2], cls=HY4StreamScheduler)
+        scheduler.schedule()
+        scheduler.schedule()
+        for _ in range(2):
+            self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-1": 1, "id-2": 1})
+        with patch.object(scheduler.kv_cache_manager, "allocate_slots", return_value=None):
+            self.assertEqual(scheduler.schedule().num_scheduled_tokens, {})
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-1": 1, "id-2": 1})
+        self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-3": 704})
 
     def test_rotate_decodes_on_a_single_capture_size(self):
         scheduler = self.scheduler(512, 576, 704, 640, grid=[2])

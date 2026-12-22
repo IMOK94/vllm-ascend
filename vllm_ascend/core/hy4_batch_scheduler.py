@@ -92,6 +92,9 @@ class HY4BatchScheduler(AsyncScheduler):
     def _prefill_budget(self, ready_count: int) -> int:
         return self.MAX_PREFILL_STEPS
 
+    def _extra_decode_group(self, ready: list[str]) -> set[str] | None:
+        return None
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         if self.pause_state == PauseState.PAUSED_ALL:
             return super().schedule(throttle_prefills=throttle_prefills)
@@ -121,7 +124,9 @@ class HY4BatchScheduler(AsyncScheduler):
         # eligibility are visible to the parent scheduler. The cadence gate
         # also prevents a blocked admission from latching the idle-step cache
         # while deferred decodes still have work.
-        selected = None if prefill else self._decode_group(ready)
+        selected = self._extra_decode_group(ready) if prefill else self._decode_group(ready)
+        if selected:
+            prefill = False
         postponed = []
         after_step = self.current_step + 2
         try:
@@ -147,6 +152,10 @@ class HY4BatchScheduler(AsyncScheduler):
                 else self._last_served.get(req.request_id, self.current_step)
                 for req in self.running
             }
+        self._record_step(prefill, result)
+        return result
+
+    def _record_step(self, prefill: bool, result: SchedulerOutput) -> None:
         if prefill:
             # On KV pressure or a blocked waiting queue, allow decodes to
             # drain immediately before retrying admission.
@@ -156,7 +165,6 @@ class HY4BatchScheduler(AsyncScheduler):
                 self._consecutive_prefills = self.MAX_PREFILL_STEPS
         else:
             self._consecutive_prefills = 0
-        return result
 
 
 class HY4InterleavedScheduler(HY4BatchScheduler):
@@ -168,3 +176,55 @@ class HY4InterleavedScheduler(HY4BatchScheduler):
         if self._decode_width == 2 and ready_count >= 2:
             return 1
         return super()._prefill_budget(ready_count)
+
+
+class HY4StreamScheduler(HY4InterleavedScheduler):
+    """Give ready pairs more decode steps after an isolated prefill."""
+
+    LONG_PREFILL_TOKENS = 512
+    # (decode steps, prefill steps), including the normal interleaved step.
+    LONG_DECODE_RATIO = (2, 1)
+    SHORT_DECODE_RATIO = (3, 2)
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._pair_ratio: tuple[int, int] | None = None
+        self._extra_pairs = 0
+        self._remainders = {self.SHORT_DECODE_RATIO: 0, self.LONG_DECODE_RATIO: 0}
+        if any(not 0 < prefills <= decodes for decodes, prefills in self._remainders):
+            raise ValueError("Decode ratios require at least one decode step per prefill")
+
+    def _extra_decode_group(self, ready: list[str]) -> set[str] | None:
+        if self._decode_width == 2 and self._extra_pairs > 0 and len(ready) >= 2:
+            # Keep the same rotation and the model-length clipping guard.
+            group = self._decode_group(ready)
+            if group and len(group) == 2:
+                return group
+        return None
+
+    def _record_step(self, prefill: bool, result: SchedulerOutput) -> None:
+        super()._record_step(prefill, result)
+        if self._decode_width != 2:
+            return
+        scheduled = result.num_scheduled_tokens
+        if prefill:
+            # Count the scheduled suffix, including a chunk tail after a hit.
+            # A new prompt replaces any unspent steps from the last prompt.
+            self._extra_pairs = 0
+            rows = sum(scheduled.values())
+            self._pair_ratio = None
+            if rows:
+                self._pair_ratio = (
+                    self.LONG_DECODE_RATIO if rows >= self.LONG_PREFILL_TOKENS else self.SHORT_DECODE_RATIO
+                )
+        elif len(scheduled) != 2:
+            self._pair_ratio = None
+            self._extra_pairs = 0
+        elif self._pair_ratio is not None:
+            # Only advance the fraction when the first pair actually ran.
+            ratio = self._pair_ratio
+            self._pair_ratio = None
+            decodes, prefills = ratio
+            self._extra_pairs, self._remainders[ratio] = divmod(self._remainders[ratio] + decodes - prefills, prefills)
+        elif self._extra_pairs:
+            self._extra_pairs -= 1
