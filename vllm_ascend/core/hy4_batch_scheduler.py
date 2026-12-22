@@ -183,8 +183,10 @@ class HY4StreamScheduler(HY4InterleavedScheduler):
 
     LONG_PREFILL_TOKENS = 512
     # (decode steps, prefill steps), including the normal interleaved step.
-    LONG_DECODE_RATIO = (2, 1)
-    SHORT_DECODE_RATIO = (3, 2)
+    # A long prefill can otherwise stall several rounds of outstanding
+    # streams. Three paired verifications bound that backlog on TP8.
+    LONG_DECODE_RATIO = (3, 1)
+    SHORT_DECODE_RATIO = (7, 4)
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)

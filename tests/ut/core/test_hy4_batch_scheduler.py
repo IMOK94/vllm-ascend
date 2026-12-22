@@ -75,7 +75,7 @@ class TestHY4BatchScheduler(unittest.TestCase):
         # independently, even across the boundary at 512 scheduled rows.
         lengths = (512, 511, 512, 128, 192, 576, 128, 256)
         for cls, steps in (
-            (HY4StreamScheduler, (0, 1, 2, 2, 1, 2, 2, 1)),
+            (HY4StreamScheduler, (0, 1, 3, 2, 2, 3, 2, 1)),
             (QuarterScheduler, (0, 1, 1, 1, 1, 2, 2, 1)),
         ):
             with self.subTest(cls=cls):
@@ -101,7 +101,7 @@ class TestHY4BatchScheduler(unittest.TestCase):
         scheduler = self.scheduler(512, 512, 704, grid=[2], cls=HY4StreamScheduler)
         scheduler.schedule()
         scheduler.schedule()
-        for _ in range(2):
+        for _ in range(3):
             self.assertEqual(scheduler.schedule().num_scheduled_tokens, {"id-1": 1, "id-2": 1})
         with patch.object(scheduler.kv_cache_manager, "allocate_slots", return_value=None):
             self.assertEqual(scheduler.schedule().num_scheduled_tokens, {})
