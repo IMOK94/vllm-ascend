@@ -75,7 +75,7 @@ class TestHY4BatchScheduler(unittest.TestCase):
         # independently, even across the boundary at 512 scheduled rows.
         lengths = (512, 511, 512, 128, 192, 576, 128, 256)
         for cls, steps in (
-            (HY4StreamScheduler, (0, 1, 3, 2, 2, 3, 2, 1)),
+            (HY4StreamScheduler, (0, 1, 3, 1, 1, 3, 2, 1)),
             (QuarterScheduler, (0, 1, 1, 1, 1, 2, 2, 1)),
         ):
             with self.subTest(cls=cls):
@@ -86,6 +86,17 @@ class TestHY4BatchScheduler(unittest.TestCase):
                     for _ in range(pairs):
                         served = scheduler.schedule().num_scheduled_tokens
                         self.assertEqual(list(served.values()), [3, 3])
+
+    def test_stream_distinguishes_equal_suffix_and_short_prompt(self):
+        scheduler = self.scheduler(512, 65, grid=[2], cls=HY4StreamScheduler)
+        step = scheduler.schedule()
+        self.assertEqual(scheduler._pair_ratio, (3, 1))
+        step.num_scheduled_tokens = {"id-1": 65}
+        scheduler._record_step(True, step)
+        self.assertEqual(scheduler._pair_ratio, (7, 4))
+        step.num_scheduled_tokens = {"id-2": 65}
+        scheduler._record_step(True, step)
+        self.assertEqual(scheduler._pair_ratio, (5, 4))
 
     def test_stream_drops_extra_decode_when_only_one_request_is_eligible(self):
         scheduler = self.scheduler(512, 512, 128, 192, grid=[2], cls=HY4StreamScheduler)

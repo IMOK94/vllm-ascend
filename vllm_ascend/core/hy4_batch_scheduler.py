@@ -187,12 +187,15 @@ class HY4StreamScheduler(HY4InterleavedScheduler):
     # streams. Three paired verifications bound that backlog on TP8.
     LONG_DECODE_RATIO = (3, 1)
     SHORT_DECODE_RATIO = (7, 4)
+    # A short prompt has less attention work to amortize than an equally
+    # short suffix of a long prompt. Keep admission close to one pair.
+    SHORT_PROMPT_RATIO = (5, 4)
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._pair_ratio: tuple[int, int] | None = None
         self._extra_pairs = 0
-        self._remainders = {self.SHORT_DECODE_RATIO: 0, self.LONG_DECODE_RATIO: 0}
+        self._remainders = {self.SHORT_DECODE_RATIO: 0, self.LONG_DECODE_RATIO: 0, self.SHORT_PROMPT_RATIO: 0}
         if any(not 0 < prefills <= decodes for decodes, prefills in self._remainders):
             raise ValueError("Decode ratios require at least one decode step per prefill")
 
@@ -215,10 +218,14 @@ class HY4StreamScheduler(HY4InterleavedScheduler):
             self._extra_pairs = 0
             rows = sum(scheduled.values())
             self._pair_ratio = None
-            if rows:
-                self._pair_ratio = (
-                    self.LONG_DECODE_RATIO if rows >= self.LONG_PREFILL_TOKENS else self.SHORT_DECODE_RATIO
-                )
+            if rows >= self.LONG_PREFILL_TOKENS:
+                self._pair_ratio = self.LONG_DECODE_RATIO
+            elif rows:
+                req = self.requests.get(next(iter(scheduled)))
+                if req is not None and req.num_prompt_tokens < self.LONG_PREFILL_TOKENS:
+                    self._pair_ratio = self.SHORT_PROMPT_RATIO
+                else:
+                    self._pair_ratio = self.SHORT_DECODE_RATIO
         elif len(scheduled) != 2:
             self._pair_ratio = None
             self._extra_pairs = 0
