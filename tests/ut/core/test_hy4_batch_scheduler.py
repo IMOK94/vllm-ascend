@@ -112,8 +112,8 @@ class TestHY4BatchScheduler(unittest.TestCase):
             scheduler._record_step(False, step)
             self.assertEqual(scheduler._extra_pairs, extra)
 
-    def test_stream_cover_old_pair_only_once_per_long_prefill(self):
-        scheduler = self.scheduler(*([512] * 10), grid=[2], cls=HY4StreamScheduler)
+    def test_stream_bound_old_pairs_per_long_prefill(self):
+        scheduler = self.scheduler(*([512] * 12), grid=[2], cls=HY4StreamScheduler)
         step = scheduler.schedule()
         marker = scheduler.current_step
         ids = list(scheduler.requests)[:8]
@@ -126,20 +126,41 @@ class TestHY4BatchScheduler(unittest.TestCase):
         self.assertEqual(scheduler._extra_pairs, 0)
         self.assertIsNone(scheduler._extra_decode_group(ids[:6]))
         self.assertIsNone(scheduler._extra_decode_group(ids[-1:]))
-        self.assertEqual(scheduler._extra_decode_group(ids.copy()), set(ids[6:]))
-        scheduler._record_step(False, step)
+        # Eleven ready streams cannot fit in a 3+2 pair rotation.
+        self.assertIsNone(scheduler._extra_decode_group(list(scheduler.requests)[:11]))
+        # Even if all streams remain overdue, the budget must expire.
+        for _ in range(2):
+            self.assertEqual(scheduler._extra_decode_group(ids.copy()), set(ids[6:]))
+            step.num_scheduled_tokens = dict.fromkeys(ids[6:], 3)
+            scheduler._record_step(False, step)
         self.assertIsNone(scheduler._extra_decode_group(ids.copy()))
 
     def test_stream_admit_small_refill_queue_before_optional_pair(self):
-        scheduler = self.scheduler(*([512] * 10), grid=[2], cls=HY4StreamScheduler)
-        ready = list(scheduler.requests)[:8]
+        scheduler = self.scheduler(*([512] * 20), grid=[2], cls=HY4StreamScheduler)
+        ready = list(scheduler.requests)[:16]
+        step = scheduler.schedule()
+        step.num_scheduled_tokens = dict.fromkeys(ready[:2], 3)
+        scheduler._long_prefill_step = None
+        scheduler._pair_ratio = None
+        scheduler._extra_pairs = 1
+        with patch.object(scheduler, "get_request_counts", return_value=(16, 1)):
+            self.assertEqual(scheduler._extra_decode_group(ready.copy()), set(ready[:2]))
+        with patch.object(scheduler, "get_request_counts", return_value=(16, 0)):
+            for _ in range(3):
+                scheduler._record_step(False, step)
         scheduler._extra_pairs = 1
         for waiting in [1, 2, 3]:
-            with patch.object(scheduler, "get_request_counts", return_value=(8, waiting)):
+            with patch.object(scheduler, "get_request_counts", return_value=(16, waiting)):
                 group = scheduler._extra_decode_group(ready.copy())
                 self.assertEqual(group, None if waiting <= 2 else set(ready[:2]))
-                self.assertEqual(scheduler._extra_decode_group(ready[:7]), set(ready[:2]))
+                self.assertEqual(scheduler._extra_decode_group(ready[:15]), set(ready[:2]))
                 self.assertEqual(scheduler._extra_pairs, 1)
+        with patch.object(scheduler, "get_request_counts", return_value=(16, 3)):
+            scheduler._record_step(False, step)
+            self.assertTrue(scheduler._refilling)
+        with patch.object(scheduler, "get_request_counts", return_value=(16, 9)):
+            scheduler._record_step(False, step)
+            self.assertFalse(scheduler._refilling)
 
     def test_stream_drops_extra_decode_when_only_one_request_is_eligible(self):
         scheduler = self.scheduler(512, 512, 128, 192, grid=[2], cls=HY4StreamScheduler)
