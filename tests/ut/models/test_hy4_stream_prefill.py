@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """No NPU needed. Check geometry, overwritten inputs, tails and graph reuse."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -24,8 +25,8 @@ def test_band_indices_and_output_ownership(monkeypatch, window, first, rows):
     ids = torch.arange(base, first + rows, dtype=torch.float32)[:, None]
     activations = []
 
-    def capture(key):
-        tiles = _geometry(cpu, key, window)
+    def capture(key, width=512):
+        tiles = _geometry(cpu, key, window, width)
 
         def replay():
             lo = activations[-1] if activations else start
@@ -63,6 +64,60 @@ def test_band_indices_and_output_ownership(monkeypatch, window, first, rows):
         assert torch.all(out[start:end] == bias)
         assert torch.all(out[:start] == -1) and torch.all(out[end:] == -1)
         assert activations[-1] == end
+
+
+@pytest.mark.parametrize("first,width", [(0, 16), (0, 127), (0, 128), (0, 129), (128, 255), (256, 273), (384, 511)])
+def test_short_window_geometry_preserves_reduction_width(first, width):
+    tiles = _geometry(torch.device("cpu"), first, True, width)
+    assert len(tiles) == min(128, width - first) // 16
+    for tile, (selected, indices) in enumerate(tiles):
+        positions = first + tile * 16 + torch.arange(16)[:, None]
+        expected = positions + torch.arange(1 - width, 1)
+        assert torch.equal(selected, expected.clamp_min(-1))
+        assert torch.equal(indices, expected.clamp_min(0).flatten())
+
+
+def test_short_window_graph_limit_keeps_cached_widths_and_full_windows(monkeypatch):
+    bands = _Bands(torch.device("cpu"), True)
+    wv = torch.zeros_like(bands.wv)
+    sink = torch.zeros_like(bands.sink)
+
+    # Keep the real capture keys and admission logic. Only the NPU execution
+    # is replaced, copying a marker from the latest staged query on replay.
+    class Graph:
+        def pool(self):
+            return 1
+
+        def replay(self):
+            bands.out.copy_(bands.q[:, :1, :1])
+
+    monkeypatch.setattr(
+        torch, "npu", SimpleNamespace(NPUGraph=Graph, graph=lambda *a, **kw: nullcontext()), raising=False
+    )
+    monkeypatch.setattr(bands, "_run", lambda first, tiles: None)
+
+    def write(width, marker, first=0, *, fallback=False):
+        rows = width - first
+        out = torch.full((rows, *bands.out.shape[1:]), -1, dtype=bands.out.dtype)
+        span = bands.write(torch.full((rows, 1, 1), marker), torch.zeros(width, 1), wv, sink, first, out)
+        end = 0 if fallback else rows // 16 * 16
+        assert span == (0, end)
+        assert torch.all(out[:end] == marker)
+        assert torch.all(out[end:] == -1)
+
+    widths = (129, 127, 384, 16, 511, 255, 128, 273)
+    for marker, width in enumerate(widths):
+        write(width, marker)
+    expected = {(i, width) for width in widths for i in range(0, width // 16 * 16, 128)}
+    assert set(bands.graphs) == expected
+    cached = bands.graphs.copy()
+    write(256, 9, fallback=True)
+    write(511, 10, first=384)
+    write(127, 11)
+    assert set(bands.graphs) == expected
+    assert all(bands.graphs[key][0] is entry[0] for key, entry in cached.items())
+    write(512, 12)
+    assert set(bands.graphs) == expected | {0, 128, 256, 384}
 
 
 def test_cpu_uses_eager_path():

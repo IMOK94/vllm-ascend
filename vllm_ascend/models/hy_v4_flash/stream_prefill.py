@@ -14,17 +14,19 @@ _SPAN = 128
 _TILE = 16
 _WINDOW = 512
 _HISTORY = 2048
+_MAX_SHORT_WIDTHS = 8
 _state = local()
 
 
-def _geometry(device, first, window):
+def _geometry(device, first, window, width=_WINDOW):
     """The first SWA row uses at most 511 preceding rows of the staging tensor."""
     q = torch.arange(first, first + _SPAN, device=device)
     tiles = []
-    for i in range(0, _SPAN, _TILE):
+    rows = min(_SPAN, (width - first) // _TILE * _TILE) if window and width < _WINDOW else _SPAN
+    for i in range(0, rows, _TILE):
         logical = q[i : i + _TILE]
         if window:
-            selected = (logical[:, None] + torch.arange(1 - _WINDOW, 1, device=device)).clamp_min(-1)
+            selected = (logical[:, None] + torch.arange(1 - width, 1, device=device)).clamp_min(-1)
             indices = (selected - max(0, first + 1 - _WINDOW)).clamp_min(0)
         else:
             cols = torch.arange(first + i + _TILE, device=device)
@@ -51,6 +53,7 @@ class _Bands:
         self.wv = torch.zeros((heads, 512, 256), dtype=torch.bfloat16, device=device)
         self.out = torch.empty((_SPAN, heads, 256), dtype=torch.bfloat16, device=device)
         self.graphs = {}
+        self.short_widths: set[int] = set()
         self.pool = None
 
     def _run(self, first, tiles):
@@ -68,15 +71,15 @@ class _Bands:
             context = torch.bmm(probs, kv[..., :512]).to(torch.bfloat16)
             self.out[i : i + _TILE].copy_(head_bmm(context, self.wv))
 
-    def _capture(self, first):
-        tiles = _geometry(self.q.device, first, self.window)
+    def _capture(self, first, width=_WINDOW):
+        tiles = _geometry(self.q.device, first, self.window, width)
         self._run(first, tiles)
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph, pool=self.pool):
             self._run(first, tiles)
         if self.pool is None:
             self.pool = graph.pool()
-        self.graphs[first] = (graph, tiles)
+        self.graphs[first if width == _WINDOW else (first, width)] = (graph, tiles)
         return graph
 
     def write(self, q, kv, wv, sink, first, out):
@@ -86,6 +89,13 @@ class _Bands:
         end = q.size(0) // _TILE * _TILE
         if end <= start:
             return 0, 0
+        # Short SWA reductions must use the exact sequence length. Bound
+        # graph growth for workloads with many distinct short prompts.
+        width = min(_WINDOW, first + q.size(0)) if self.window else _WINDOW
+        if width < _WINDOW and width not in self.short_widths:
+            if len(self.short_widths) >= _MAX_SHORT_WIDTHS:
+                return 0, 0
+            self.short_widths.add(width)
         self.sink.copy_(sink.view(-1))
         self.wv.copy_(wv)
         if not self.window:
@@ -103,7 +113,11 @@ class _Bands:
                 self.q[hi - lo :].zero_()
                 pad = size if self.window else first + hi
                 self.kv[pad : pad + _SPAN - (hi - lo)].zero_()
-            graph = self.graphs[band][0] if band in self.graphs else self._capture(band)
+            if width == _WINDOW:
+                graph = self.graphs[band][0] if band in self.graphs else self._capture(band)
+            else:
+                key = (band, width)
+                graph = self.graphs[key][0] if key in self.graphs else self._capture(band, width)
             graph.replay()
             out[lo:hi].copy_(self.out[: hi - lo].view_as(out[lo:hi]))
         return start, end
@@ -118,9 +132,7 @@ def replay_tiles(q, kv, wv, sink, first, out, window, scale):
         or torch.npu.is_current_stream_capturing()
         or first < 0
         or first % _SPAN
-        # Short windows use min(sequence length, 512) columns. Padding
-        # that reduction to 512 can change FP32 softmax rounding.
-        or (window and first + q.size(0) < _WINDOW)
+        or torch.is_autocast_enabled("npu")
         or scale != 0.0625
         or q.dtype != torch.float32
         or q.shape[1:] != (heads, 576)
